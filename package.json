@@ -7,7 +7,7 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "test": "node --test tests/icloud-profiles.test.mjs tests/icloud-availability.test.mjs tests/kpi-waveforms.test.mjs tests/utc-milliseconds.test.mjs tests/time-zone.test.mjs tests/ic-engine.test.mjs tests/device-domains.test.mjs tests/question-inventory.test.mjs tests/alarm-identity.test.mjs",
+    "test": "node --test tests/icloud-profiles.test.mjs tests/icloud-availability.test.mjs tests/kpi-waveforms.test.mjs tests/utc-milliseconds.test.mjs tests/time-zone.test.mjs tests/ic-engine.test.mjs tests/device-domains.test.mjs tests/question-inventory.test.mjs tests/alarm-identity.test.mjs tests/interaction-score.test.mjs",
     "test:data": "node tests/contract-inputs.test.mjs && node tests/icloud-data.test.mjs && node --test tests/ic-base-snapshot-exam.test.mjs",
     "test:matrix": "node tests/ic-matrix.test.mjs"
   }
