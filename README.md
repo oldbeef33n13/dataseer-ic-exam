@@ -18,6 +18,8 @@
 
 考官在 DSH 中使用 `@local/dsh-plugin-exam` 连接考生环境、发题和处理待办。用法见《考官须知》。
 
+I1–I7 是交互能力卷，共 35 题 37 问，包含 14 个反向案例。题中的「交互复核」仅供考官使用。收卷后按[人工复核与评分](docs/interaction-score.md)记录五个维度的观察证据。原有 `exam_report` 保持独立。
+
 ## 配套数据
 
 领域模型负责发布 `generation-contract.json` 和 `source_catalog.json`；本仓只消费这两个 JSON 输入，不读取模型源码，不需要 Telora、WASM 或相邻仓库检出。输入目录哈希不匹配时拒绝生成。

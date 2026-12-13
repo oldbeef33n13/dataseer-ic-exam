@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createSqlHelpers } from './engine/sql-helpers.mjs';
 import { volumes as defaultVolumes } from './exams/registry.mjs';
@@ -136,7 +136,7 @@ export function checkExamCoverage(db, directory, {
 
     const seenIds = new Set();
     for (const file of files) {
-      const id = file.split('/').at(-1).replace(/\.md$/i, '');
+      const id = basename(file).replace(/\.md$/i, '');
       const source = readFileSync(file, 'utf8');
       const spec = catalog.get(id);
       if (!spec || spec.volume !== volume.id) {

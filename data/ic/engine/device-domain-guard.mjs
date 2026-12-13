@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { COL, FC, NET, PON, SRV, STO } from './device-domains.mjs';
 
 export const deviceDomainModule = 'data/ic/engine/device-domains.mjs';
@@ -247,7 +247,7 @@ export function scanDeviceDomainModules(repoRoot) {
   }
   const hits = [];
   for (const file of files.sort()) {
-    const path = relative(repoRoot, file);
+    const path = relative(repoRoot, file).split(sep).join('/');
     const source = readFileSync(file, 'utf8');
     for (const hit of findDeviceDomainLiteralDrift(source, path)) {
       // These values are emitted as MECATEGORY and subClassName in generated records.
