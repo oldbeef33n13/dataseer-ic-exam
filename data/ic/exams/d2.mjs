@@ -108,7 +108,7 @@ export default {
       AND (SELECT memUsage FROM ServerDeviceKPI WHERE resId=d.id AND memUsage IS NOT NULL ORDER BY ts DESC LIMIT 1)>80`);
     w.add(d2(2), `SELECT p.id FROM PhysicalServerPSU p JOIN ${SRV} d ON p.parentResId=d.oriResId WHERE d.name LIKE '%江州计算%' AND p.ratedPower>300`);
     w.add(d2(3), `SELECT d.id FROM EnterpriseSlot s JOIN ${NET} d ON s.refParentNE=d.id WHERE ${hq} AND s.unifiedHealthStatus=1`);
-    w.add(d2(4), `SELECT k.ts FROM NetworkDeviceBoardKPI k JOIN EnterpriseSlot s ON k.resId=s.slotNativeId AND k.parentId=s.refParentNE JOIN ${NET} d ON s.refParentNE=d.id WHERE ${hq} AND ${lastDay}`, 3);
+    w.add(d2(4), `SELECT k.ts FROM NetworkDeviceBoardKPI k JOIN EnterpriseSlot s ON k.resId=s.slotNativeId AND k.parentId=s.refParentNE JOIN ${NET} d ON s.refParentNE=d.id WHERE ${hq} AND s.functionType='OTHER' AND ${lastDay}`, 3);
     w.add(d2(5), alarm(NET, `${hq} AND ${sw} AND a.CLEARED=0`), 3);
     w.add(d2(6), alarm(SRV, `${hq} AND a.SEVERITY=2`, `a.OCCURUTC >= ${end - 7 * dayMs} AND a.OCCURUTC < ${end}`), 1);
     w.add(d2(7), `SELECT t.resId FROM EntTerminalElement t JOIN ${NET} d ON t.accessDeviceId=d.id WHERE d.name='D2-总部接入交换机-01' AND d.unifiedStatus='0'`, 2);

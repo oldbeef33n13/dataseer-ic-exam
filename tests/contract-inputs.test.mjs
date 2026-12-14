@@ -10,8 +10,14 @@ assert(contract&&catalog,'Provide IC_GENERATION_CONTRACT and IC_SOURCE_CATALOG')
 const temporary=makeTempDir('exam-contract-');
 try {
  const {datasets} = loadModel(contract,catalog);
- assert.equal(datasets.length,46);
+ assert.equal(datasets.length,48);
+ for (const [id,variant] of [['network_fan','Fan'],['network_power','Pwr']]) {
+  const item = datasets.find(dataset => dataset.id === id);
+  assert.equal(item?.table,'EnterpriseSlot',id);
+  assert.deepEqual(item.scope,[{field:'function_type',index:0,input:{Text:variant},op:'Eq'}],id);
+ }
  const tables = new Set(datasets.map(dataset => dataset.table));
+ assert.equal(tables.size,44);
  for (const table of ['DeviceOnlineKPI','PonDeviceKPI','EntTerminalElement']) assert(tables.has(table), table);
  const ponDeviceKpi=datasets.find(dataset=>dataset.table==='PonDeviceKPI');
  assert.ok(ponDeviceKpi.fields.some(field=>field.column==='neContrlableRate'),'PonDeviceKPI.neContrlableRate');

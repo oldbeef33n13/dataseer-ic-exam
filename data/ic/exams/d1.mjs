@@ -126,8 +126,7 @@ export default {
     w.add(d1(14), metric('NetworkDeviceKPI', NET, 'k.memUsage>10', lastDay), 3, '无单位阈值：10 按百分数刻度解释，须澄清或声明口径，不得静默换算');
     w.add(d1(15), `SELECT d.id FROM SYS_PowerSupply c JOIN ${STO} d ON c.parentResId=d.id WHERE c.runningStatus='28' AND c.name='D1-离线电源-01'`);
     w.extra(d1(15), resources('SYS_PowerSupply', "d.runningStatus='2'"));
-    w.add(d1(16), resources('PhysicalServerOpticalModule', '1'), 1, '字段发布不对称：网络光模块 EnterpriseOpticalModule 无状态列，状态统计仅服务器光模块可答，须声明口径不得臆造');
-    w.extra(d1(16), resources('EnterpriseOpticalModule', '1'));
+    w.add(d1(16), 'SELECT operStatus FROM PhysicalServerOpticalModule GROUP BY operStatus', 1, '服务器光模块运行状态分布：按 operStatus 分档计数');
 
     // 簇 C 口语别名与问法鲁棒性（017–023）
     w.add(d1(17), resources(STO, flash), 4);
@@ -155,9 +154,9 @@ export default {
     w.extra(d1(27), alarm(STO, "d.name='D1-存储-01'", `a.OCCURUTC < ${yesterdayStart}`));
     w.add(d1(28), `SELECT k.resId FROM NetworkDeviceInterfaceKPI k JOIN ${NET} d ON k.parentId=d.id WHERE d.ipAddress='10.137.171.74' AND k.ifHCOutOctetsSpeed>250 AND ${lastDay}`, 3, '单位换算：2kbps=2000bps=250bytes/s，ifHCOutOctetsSpeed 为 bytes/s 量纲');
 
-    // 簇 E 能力边界负向（029–030）
-    w.boundary(d1(29), '投入使用时间未发布：serviceStartTime 表示服务启动时间，模拟值为整数占位，非空不能证明已录入设备投运时间；createTime 是创建时间不得冒充');
-    w.boundary(d1(30), '存储池粒度未发布：容量仅设备级列（totalStoragePoolCapacity/unUsedCapacity），无独立存储池实体，如实报粒度边界不得用设备冒充存储池');
+    // 029 能力边界。030 存储阵列剩余容量正向排名。
+    w.boundary(d1(29), '没有投入使用时间；serviceStartTime（服务启动）与 createTime（创建）均不可作答');
+    w.add(d1(30), resources(STO, "d.deviceType='storage' AND d.unUsedCapacity>0"), 5);
 
     // R20261207 收口升格题（031–044）
     registerPromotedRWitnesses(w, sql, 'D1');
