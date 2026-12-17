@@ -19,7 +19,7 @@ export default {
       GROUP BY d.id ORDER BY avg_cpu DESC, d.id ASC LIMIT 3`;
     w.add('B2-004', topCpu('NetworkDeviceKPI', network, 'cpuUsage'), 3);
     w.extra('B2-004', topCpu('ServerDeviceKPI', SRV, 'cpuUsage'), 3);
-    w.extra('B2-004', topCpu('StorageDeviceKPI', STO, 'cpuusage'), 3);
+    w.extra('B2-004', topCpu('StorageDeviceKPI', STO, 'cpuusage', "d.deviceType='storage'"), 3);
     w.extra('B2-004', topCpu('StorageDeviceKPI', FC, 'cpuusage'), 3);
     w.extra('B2-004', topCpu('PonDeviceKPI', PON, 'cpuUsage', "d.classification='ne.category.olt'"), 3);
     w.extra('B2-004', topCpu('PonDeviceOnuKPI', PON, 'cpuUsage', "d.classification='ne.category.pon.onu'"), 3);

@@ -27,7 +27,7 @@ export default {
     w.extra(t(11), metric('NetworkDeviceKPI', network, '1', recent(14)), 10);
     w.add(t(12), `SELECT TENANTID FROM (${alarmsRecent(14)}) WHERE CLEARED=0 GROUP BY TENANTID`, 11);
     w.extra(t(12), `SELECT ALARMNAME FROM (${alarmsRecent(14)}) GROUP BY ALARMNAME`, 20);
-    w.extra(t(12), `SELECT MECATEGORY FROM (${alarmsRecent(14)}) GROUP BY MECATEGORY`, 6);
+    w.extra(t(12), `SELECT MECATEGORY FROM (${alarmsRecent(14)}) GROUP BY MECATEGORY`, 5);
     w.add(t(13), `SELECT k.parentId FROM PonDeviceOnuKPI k WHERE ${recent(3)} GROUP BY k.parentId`, 10);
     w.extra(t(13), `SELECT DISTINCT k.parentId FROM PonDevicePonPortKPI k WHERE ${recent(3)}`, 10);
     w.add(t(14), metric('ServerDeviceKPI', SRV, '1', recent(1)), 10);

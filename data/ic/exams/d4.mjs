@@ -1,4 +1,5 @@
-import { NET, SRV, STO, PON, six } from '../engine/device-domains.mjs';
+import { NET, SRV, STO, PON, primaryDomains } from '../engine/device-domains.mjs';
+import { createZonedCalendar } from '../engine/time-zone.mjs';
 import { registerPromotedRWitnesses } from './r-week-fixtures.mjs';
 const day = 86400000;
 const hour = 3600000;
@@ -6,11 +7,11 @@ const d4 = n => `D4-${String(n).padStart(3, '0')}`;
 
 export default {
   id: 'D4',
-  questionCount: 38,
+  questionCount: 40,
   dependsOn: ['shared-baseline'],
 
   build(ctx) {
-    const { builder, shared, anchorMs, options } = ctx;
+    const { builder, shared, anchorMs, options, schemaCtx } = ctx;
     const windowDays = options.days;
     const otherTenantId = shared.otherTenant.REL_TENANT_ID;
 
@@ -174,13 +175,37 @@ export default {
     // createTime 取默认（锚点前 60 天），不落入今天添加窗，与 D4-018 人群隔离。
     const pwrSrv = builder.addDevice(SRV, 'power-01', { ...place, name: 'D4-功率服务器-01', classification: 'ne.category.server.rack', manufacturer: '华为', unifiedStatus: '0' });
     builder.overrideMetric(pwrSrv, 'ServerDeviceKPI', 'systemPower', () => 900);
+
+    // 7. #43-11：今天平均发送带宽利用率超过 10% 的 ONU 与低档对照
+    const onuOutOlt = builder.addDevice(PON, 'onu-out-olt-01', {
+      ...place, name: 'D4-ONU发送OLT-01', classification: 'ne.category.olt', manufacturer: '华为', unifiedStatus: '0',
+    });
+    const onuOutHigh = builder.addDevice(PON, 'onu-out-high-01', {
+      ...place, name: 'D4-发送ONU高-01', classification: 'ne.category.pon.onu', parentOltResId: onuOutOlt.id, manufacturer: '华为', unifiedStatus: '0',
+    });
+    builder.overrideMetric(onuOutHigh, 'PonDeviceOnuKPI', 'ifOutBandRate', () => 25);
+    const onuOutLow = builder.addDevice(PON, 'onu-out-low-01', {
+      ...place, name: 'D4-发送ONU低-01', classification: 'ne.category.pon.onu', parentOltResId: onuOutOlt.id, manufacturer: '华为', unifiedStatus: '0',
+    });
+    builder.overrideMetric(onuOutLow, 'PonDeviceOnuKPI', 'ifOutBandRate', () => 5);
+
+    // 8. #43-12：具名 AP 当前关联终端数量（最新 1 小时 18，更早采样 6，使最新值 ≠ 窗口均值）
+    const apMember = schemaCtx.enumDefinitions.get(`${NET}.classification`)?.find(m => m.id === 'Ap');
+    const apWires = (apMember?.wires ?? []).map(wire => (wire && typeof wire === 'object' ? Object.values(wire)[0] : wire));
+    const apClass = apWires.find(wire => wire === 'ne.category.fatap' || wire === 'AP') ?? apWires[0] ?? 'ne.category.fatap';
+    const ap122 = builder.addDevice(NET, 'ap-122', {
+      ...place, name: 'D4-AP-122', classification: apClass, typeId: 'Ap', manufacturer: '华为', unifiedStatus: '0',
+    });
+    builder.overrideMetric(ap122, 'NetworkAPKPI', 'hwCurrAssStationCount', (_id, t) => (
+      t >= anchorMs - hour ? 18 : 6
+    ));
   },
 
   registerWitnesses(w, sql) {
     const { hq, company, flash, window, recent, lastDay, alarmFrom, alarmWindow, end, day: dayMs, sqlTime, calendar, todayWindow } = sql;
     const { todayStart, yesterdayStart } = calendar;
     const today = todayWindow;
-    const devUnion = where => six.map(t =>
+    const devUnion = where => primaryDomains.map(t =>
       `SELECT d.id ${alarmFrom(t)} WHERE ${where}`
     ).join(' UNION ALL ');
     // 当日不可达比率直接取 PonDeviceKPI.neContrlableRate 实际采样（模型名 ne_unreachable_rate），不从在线率换算。
@@ -307,6 +332,26 @@ export default {
 
     // R20261207 收口升格题（034–038）
     registerPromotedRWitnesses(w, sql, 'D4');
+
+    // L #43 补题（039–040）
+    if (end === todayStart) w.boundary(d4(39), '客户端当地零点的当天窗口为空');
+    else {
+      const onuOutAvg = name => `SELECT d.id FROM PonDeviceOnuKPI k JOIN ${PON} d ON k.resId=d.id
+        WHERE d.classification='ne.category.pon.onu' AND d.name='${name}' AND ${today} GROUP BY d.id`;
+      w.add(d4(39), `${onuOutAvg('D4-发送ONU高-01')} HAVING AVG(k.ifOutBandRate)>10`, end - todayStart < hour ? 0 : 1,
+        '今天按会话客户端时区自然日半开窗，逐 ONU 求发送带宽利用率均值（百分数刻度 >10）；当地零点时窗口为空');
+      w.extra(d4(39), `${onuOutAvg('D4-发送ONU低-01')} HAVING AVG(k.ifOutBandRate)<=10`, end - todayStart < hour ? 0 : 1);
+    }
+
+    w.add(d4(40), `SELECT resId FROM (
+      SELECT k.resId, k.hwCurrAssStationCount,
+        ROW_NUMBER() OVER (PARTITION BY k.resId ORDER BY k.ts DESC) AS rn
+      FROM NetworkAPKPI k JOIN ${NET} d ON k.resId=d.id
+      WHERE d.name='D4-AP-122' AND ${lastDay} AND k.hwCurrAssStationCount IS NOT NULL
+    ) WHERE rn=1 AND hwCurrAssStationCount=18`, 1);
+    w.extra(d4(40), `SELECT k.resId FROM NetworkAPKPI k JOIN ${NET} d ON k.resId=d.id
+      WHERE d.name='D4-AP-122' AND ${lastDay} AND k.hwCurrAssStationCount IS NOT NULL
+      GROUP BY k.resId HAVING AVG(k.hwCurrAssStationCount) < 18 AND MAX(k.hwCurrAssStationCount) = 18`, 1);
   },
 
   counterexamples: [
@@ -323,5 +368,10 @@ export default {
     }, sharedFixture: false },
     { questionId: d4(31), checkIndex: 1, sql: `UPDATE ${PON} SET nePatchVersion='SPH001' WHERE name LIKE 'D4-补丁SPH003-%'`, sharedFixture: true },
     { questionId: d4(32), checkIndex: 1, sql: `DELETE FROM T_CURRENT_ALARM WHERE MENAME='D4-多紧急OLT-01' AND ALARMNAME='光模块故障'`, sharedFixture: true },
+    { questionId: d4(39), checkIndex: 0, sql: (anchor, timeZone) => {
+      const cal = createZonedCalendar(Date.parse(anchor), timeZone);
+      return `UPDATE PonDeviceOnuKPI SET ifOutBandRate=5 WHERE ts >= '${new Date(cal.todayStart).toISOString()}' AND resId=(SELECT id FROM ${PON} WHERE name='D4-发送ONU高-01')`;
+    }, sharedFixture: false },
+    { questionId: d4(40), checkIndex: 0, sql: anchor => `UPDATE NetworkAPKPI SET hwCurrAssStationCount=NULL WHERE resId=(SELECT id FROM ${NET} WHERE name='D4-AP-122') AND ts >= '${new Date(Date.parse(anchor) - hour).toISOString()}'`, sharedFixture: false },
   ],
 };

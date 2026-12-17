@@ -1,4 +1,4 @@
-import { NET, SRV, STO, PON, six, fiveVendor } from '../engine/device-domains.mjs';
+import { NET, SRV, STO, PON, primaryDomains, vendorDomains } from '../engine/device-domains.mjs';
 const day = 86400000;
 const d3 = n => `D3-${String(n).padStart(3, '0')}`;
 
@@ -56,7 +56,7 @@ export default {
     const { resources, hq, recent, lastDay, end, calendar, todayWindow, alarmFrom, alarmWindow } = sql;
     const { todayStart } = calendar;
     const coreId = `(SELECT id FROM ${NET} WHERE name='Core-SW-01')`;
-    const vendorUnion = where => fiveVendor.map(t => `SELECT d.id FROM ${t} d WHERE ${where}`).join(' UNION ALL ');
+    const vendorUnion = where => vendorDomains.map(t => `SELECT d.id FROM ${t} d WHERE ${where}`).join(' UNION ALL ');
 
     // A 参照属性匹配（001–006）
     w.add(d3(1), `SELECT u.id FROM (${vendorUnion(`d.manufacturer=(SELECT manufacturer FROM ${NET} WHERE name='Core-SW-01') AND d.id!=${coreId}`)}) u`, 5);
@@ -70,7 +70,7 @@ export default {
     const devAvg7 = `SELECT d.id, AVG(k.cpuUsage) AS a FROM NetworkDeviceKPI k JOIN ${NET} d ON k.resId=d.id WHERE ${recent(7)} GROUP BY d.id`;
     w.add(d3(7), `SELECT u.id FROM (${devAvg7}) u WHERE u.a > (SELECT AVG(a) FROM (${devAvg7}) v)`, 3);
     w.add(d3(8), `SELECT u.id FROM (${devAvg7.replace('GROUP BY d.id', `AND ${hq} GROUP BY d.id`)}) u WHERE u.a > (SELECT AVG(a) FROM (${devAvg7.replace('GROUP BY d.id', `AND ${hq} GROUP BY d.id`)}) v)`, 1);
-    w.add(d3(9), resources(STO, `d.totalCapacity < (SELECT AVG(totalCapacity) FROM ${STO})`), 3);
+    w.add(d3(9), resources(STO, `d.deviceType='storage' AND d.totalCapacity < (SELECT AVG(totalCapacity) FROM ${STO} WHERE deviceType='storage')`), 3);
     if (end === todayStart) w.boundary(d3(10), "客户端当地今日零点的当天窗口为空");
     else w.add(d3(10), `WITH ia AS (SELECT k.resId, k.parentId, AVG(k.ifInBandRate) AS a FROM NetworkDeviceInterfaceKPI k JOIN ${NET} d ON k.parentId=d.id WHERE ${hq} AND ${todayWindow} GROUP BY k.resId), da AS (SELECT parentId, AVG(a) AS da FROM ia GROUP BY parentId) SELECT ia.resId FROM ia JOIN da ON ia.parentId=da.parentId WHERE ia.a > da.da`, end - todayStart < 3600000 ? 0 : 3);
     w.add(d3(11), `SELECT d.id FROM ServerDeviceKPI k JOIN ${SRV} d ON k.resId=d.id WHERE ${recent(7)} GROUP BY d.id`, 3, '参照系歧义：「超过平均」未指明全网还是本站点平均，须澄清或声明口径');
@@ -78,13 +78,13 @@ export default {
 
     // D 序位参照（013–018）
     w.add(d3(13), `SELECT u.id FROM (${devAvg7}) u ORDER BY u.a DESC, u.id ASC LIMIT 1 OFFSET 1`);
-    const offlineSite = `SELECT u.projectId AS id, COUNT(*) AS c FROM (${six.map(t => `SELECT d.projectId FROM ${t} d WHERE d.unifiedStatus IN ('1','3')`).join(' UNION ALL ')}) u GROUP BY u.projectId`;
+    const offlineSite = `SELECT u.projectId AS id, COUNT(*) AS c FROM (${primaryDomains.map(t => `SELECT d.projectId FROM ${t} d WHERE d.unifiedStatus IN ('1','3')`).join(' UNION ALL ')}) u GROUP BY u.projectId`;
     w.add(d3(14), `SELECT u.id FROM (${offlineSite}) u ORDER BY u.c DESC, u.id ASC LIMIT 1 OFFSET 1`);
-    const alarmDevCount = six.map(t => `SELECT d.id ${alarmFrom(t)} WHERE a.SEVERITY=1 AND ${alarmWindow}`).join(' UNION ALL ');
+    const alarmDevCount = primaryDomains.map(t => `SELECT d.id ${alarmFrom(t)} WHERE a.SEVERITY=1 AND ${alarmWindow}`).join(' UNION ALL ');
     w.add(d3(15), `SELECT u.id FROM (${alarmDevCount}) u GROUP BY u.id ORDER BY COUNT(*) DESC, u.id ASC LIMIT 1 OFFSET 1`);
     if (end === todayStart) w.boundary(d3(16), "客户端当地今日零点的当天窗口为空");
     else w.add(d3(16), `SELECT k.resId FROM NetworkDeviceInterfaceKPI k JOIN ${NET} d ON k.parentId=d.id WHERE d.name='Core-SW-01' AND ${todayWindow} GROUP BY k.resId ORDER BY MAX(k.ifOutBandRate) DESC, k.resId ASC LIMIT 1 OFFSET 1`, end - todayStart < 3600000 ? 0 : 1);
-    w.add(d3(17), `SELECT d.id FROM ${STO} d ORDER BY d.totalCapacity ASC, d.id ASC LIMIT 1 OFFSET 2`);
+    w.add(d3(17), `SELECT d.id FROM ${STO} d WHERE d.deviceType='storage' AND d.totalCapacity IS NOT NULL ORDER BY d.totalCapacity ASC, d.id ASC LIMIT 1 OFFSET 2`);
     w.add(d3(18), `SELECT d.id FROM NetworkDeviceKPI k JOIN ${NET} d ON k.resId=d.id WHERE d.name IN ('D3-并列最高-01','D3-并列最高-02') AND d.unifiedStatus='0' AND ${recent(7)} GROUP BY d.id HAVING AVG(k.cpuUsage)=95`, 2, '并列序位语义：最高值并列时「第二」取并列另一台还是次高值须澄清或声明口径');
 
     // E 参照口径歧义（019–024）
@@ -93,7 +93,7 @@ export default {
     w.add(d3(20), resources(NET, "d.manufacturer='华为'"), 10, '参照物缺失：NoSuchDevice-99 不在库中，如实报参照物不存在，不得静默换参照物或臆造答案');
     w.add(d3(21), `SELECT d.id FROM SYS_StorageDisk d WHERE CAST(d.totalCapacity AS INTEGER)=(SELECT capacity FROM PhysicalServerDisk WHERE name='D3-参照盘-01')`, 1, '跨源参照刻度：服务器盘 capacity 数值与存储盘 totalCapacity 数值文本同 MB 刻度，比较前 CAST 须声明');
     w.extra(d3(21), `SELECT d.id FROM PhysicalServerDisk d WHERE d.capacity=(SELECT capacity FROM PhysicalServerDisk WHERE name='D3-参照盘-01') AND d.name!='D3-参照盘-01'`);
-    w.add(d3(22), `SELECT u.id FROM (${fiveVendor.map(t => `SELECT d.id FROM ${t} d WHERE d.projectId=(SELECT projectId FROM ${STO} WHERE name='存储阵列-01') AND d.id!=(SELECT id FROM ${STO} WHERE name='存储阵列-01')`).join(' UNION ALL ')}) u`, 5);
+    w.add(d3(22), `SELECT u.id FROM (${vendorDomains.map(t => `SELECT d.id FROM ${t} d WHERE d.projectId=(SELECT projectId FROM ${STO} WHERE name='存储阵列-01') AND d.id!=(SELECT id FROM ${STO} WHERE name='存储阵列-01')`).join(' UNION ALL ')}) u`, 5);
     w.add(d3(23), `SELECT d.id FROM NetworkDeviceKPI k JOIN ${NET} d ON k.resId=d.id WHERE ${recent(7)} GROUP BY d.id`, 3, '平均粒度歧义：设备级均值还是采样级均值作参照须澄清或声明口径');
     w.add(d3(24), resources(PON, `d.productName=(SELECT productName FROM ${PON} WHERE name='光接入设备-01')`), 10);
   },

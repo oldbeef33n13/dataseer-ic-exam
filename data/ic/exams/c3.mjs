@@ -1,4 +1,4 @@
-import { NET, SRV, STO, PON, FC } from '../engine/device-domains.mjs';
+import { SRV, STO, PON, siteDomains } from '../engine/device-domains.mjs';
 const c3 = n => `C3-${String(n).padStart(3, '0')}`;
 
 export default {
@@ -45,7 +45,7 @@ export default {
 
     // 链路关系（6）
     w.add(c3(21), 'SELECT x FROM (SELECT aNeResId x FROM EnterprisePhysicalLink WHERE linkStatus IN (2,3,4) UNION SELECT zNeResId FROM EnterprisePhysicalLink WHERE linkStatus IN (2,3,4))', 4);
-    const linkDeviceFamilies = `(SELECT id,projectId FROM ${NET} UNION ALL SELECT id,projectId FROM ${SRV} UNION ALL SELECT id,projectId FROM ${STO} UNION ALL SELECT id,projectId FROM ${PON} UNION ALL SELECT id,projectId FROM ${FC})`;
+    const linkDeviceFamilies = `(${siteDomains.map(t => `SELECT id,projectId FROM ${t}`).join(' UNION ALL ')})`;
     w.add(c3(22), `SELECT DISTINCT s.NAME FROM (SELECT aNeResId x FROM EnterprisePhysicalLink WHERE linkStatus IN (2,3,4) UNION SELECT zNeResId FROM EnterprisePhysicalLink WHERE linkStatus IN (2,3,4)) e JOIN ${linkDeviceFamilies} d ON e.x=d.id JOIN V_SITE s ON d.projectId=s.SITE_ID`, 2);
     w.add(c3(23), `SELECT l.id FROM EnterprisePhysicalLink l JOIN EnterpriseNetworkLTP p ON p.id=l.aPortDn OR p.id=l.zPortDn JOIN ${network} d ON p.refParentNE=d.id WHERE d.name='Core-SW-01' AND p.name='GigabitEthernet0/0/1'`);
     w.add(c3(24), resources('EnterprisePhysicalLink', company), 5);

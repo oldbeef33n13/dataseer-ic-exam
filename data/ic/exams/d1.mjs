@@ -1,4 +1,4 @@
-import { NET, SRV, STO, PON, FC, COL, six } from '../engine/device-domains.mjs';
+import { NET, SRV, STO, PON, COL, primaryDomains } from '../engine/device-domains.mjs';
 import { registerPromotedRWitnesses, promotedRCounterexamples } from './r-week-fixtures.mjs';
 const day = 86400000;
 const d1 = n => `D1-${String(n).padStart(3, '0')}`;
@@ -8,7 +8,7 @@ const unionIds = (tables, where = '1') =>
 
 export default {
   id: 'D1',
-  questionCount: 44,
+  questionCount: 45,
   dependsOn: ['shared-baseline'],
 
   build(ctx) {
@@ -85,6 +85,27 @@ export default {
       builder.overrideMetric({ id: `${ifCtrlPrefix}p${port}` }, 'NetworkDeviceInterfaceKPI',
         'ifInBandRate', () => 2);
     }
+
+    // 10. #40-10：Acc-SW-01（10.136.253.12）上 LLDP(linkType=1) 计数；OMCI(13) 作对照不计入
+    const hqPlace = { tenantId: shared.hq.TENANT_ID, projectId: shared.hq.SITE_ID };
+    const lldpPeer = builder.addDevice(NET, 'lldp-peer-01', {
+      ...hqPlace,
+      name: 'D1-LLDP对端-01',
+      classification: 'LSW',
+      typeId: 'Lsw',
+      manufacturer: '华为',
+      unifiedStatus: '0',
+    });
+    builder.addLink(shared.access, lldpPeer, 'lldp-1', {
+      name: 'D1-LLDP链路-01',
+      linkStatus: 0,
+      linkType: 1,
+    });
+    builder.addLink(shared.access, lldpPeer, 'omci-decoy', {
+      name: 'D1-OMCI链路-01',
+      linkStatus: 0,
+      linkType: 13,
+    });
   },
 
   registerWitnesses(w, sql) {
@@ -93,7 +114,7 @@ export default {
     const hubId = `(SELECT id FROM ${NET} WHERE name='D1-汇聚交换机-01')`;
 
     // 簇 A 极短省略还原（001–007）
-    w.add(d1(1), `SELECT u.id FROM (${unionIds(six, "d.unifiedStatus IN ('1','3')")}) u`, 5);
+    w.add(d1(1), `SELECT u.id FROM (${unionIds(primaryDomains, "d.unifiedStatus IN ('1','3')")}) u`, 5);
     w.add(d1(2), resources('EnterpriseSlot', "d.functionType='PWR' AND d.unifiedHealthStatus=1 AND d.name='D1-电源插槽-01'"));
     w.extra(d1(2), resources('PhysicalServerPSU', 'd.unifiedHealthStatus=1'));
     w.extra(d1(2), resources('SYS_PowerSupply', 'd.unifiedHealthStatus=1'));
@@ -109,10 +130,9 @@ export default {
       `SELECT d.classification AS type FROM ${SRV} d WHERE d.classification IS NOT NULL`,
       `SELECT d.subClassName AS type FROM ${STO} d WHERE d.subClassName IS NOT NULL`,
       `SELECT d.classification AS type FROM ${PON} d WHERE d.classification IS NOT NULL AND d.classification!='ne.category.pon.spl'`,
-      `SELECT 'FcSwitch' AS type FROM ${FC} d`,
       `SELECT d.classification AS type FROM ${COL} d WHERE d.classification IS NOT NULL`,
     ].join(' UNION ALL ');
-    w.add(d1(8), `SELECT u.type FROM (${typeUnion}) u`, 10, '全网口径：六设备域不含接入终端，分光器属无源部件不计入受管设备；「类型」字段各域不同（classification/subClassName/常量），须声明口径');
+    w.add(d1(8), `SELECT u.type FROM (${typeUnion}) u`, 10, '全网口径：主设备五表不含接入终端，分光器属无源部件不计入受管设备；「类型」字段各域不同（classification/subClassName），FC 交换机作为存储设备子集归档且不重复计数，须声明口径');
     w.extra(d1(8), resources(PON, "d.classification='ne.category.pon.spl'"));
     w.extra(d1(8), resources('EntTerminalElement', '1'), 5);
     w.add(d1(9), resources(SRV, "d.name='D1-异常服务器-01' AND d.unifiedStatus='2'"), 1, '异常口径：口语「异常」未钉死码值，告警档 2 与离线档 1/3 须澄清或声明选择');
@@ -160,6 +180,15 @@ export default {
 
     // R20261207 收口升格题（031–044）
     registerPromotedRWitnesses(w, sql, 'D1');
+
+    // 045：江州总部 Acc-SW-01 上来源为 1（LLDP）的物理链路数量
+    const accLldp = `SELECT DISTINCT l.id FROM EnterprisePhysicalLink l
+      JOIN ${NET} d ON l.aNeResId=d.id OR l.zNeResId=d.id
+      JOIN V_SITE s ON d.projectId=s.SITE_ID
+      WHERE s.NAME='江州总部' AND d.ipAddress='10.136.253.12'
+        AND d.classification IN ('LSW','ne.category.switch') AND l.linkType=1`;
+    w.add(d1(45), accLldp, 1, '口语「来源为 1」→ linkType=1（LLDP）；按链路身份去重，不混 OMCI=13');
+    w.extra(d1(45), `SELECT l.id FROM EnterprisePhysicalLink l WHERE l.name='D1-OMCI链路-01' AND l.linkType=13`);
   },
 
   counterexamples: [
@@ -172,6 +201,7 @@ export default {
     { questionId: d1(25), checkIndex: 0, sql: "DELETE FROM EntTerminalElement WHERE name LIKE 'D1-终端-%'", sharedFixture: false },
     { questionId: d1(26), checkIndex: 0, sql: `UPDATE NetworkDeviceInterfaceKPI SET ifInBandRate=2 WHERE resId IN (SELECT id FROM EnterpriseNetworkLTP WHERE refParentNE=(SELECT id FROM ${NET} WHERE name='D1-接口设备-01'))`, sharedFixture: false },
     { questionId: d1(27), checkIndex: 0, sql: `UPDATE T_CURRENT_ALARM SET OCCURUTC=OCCURUTC-4*${day} WHERE EXISTS (SELECT 1 FROM ${STO} d WHERE d.name='D1-存储-01' AND T_CURRENT_ALARM.MEDN IN (d.id, d.sn))`, sharedFixture: false },
+    { questionId: d1(45), checkIndex: 0, sql: "UPDATE EnterprisePhysicalLink SET linkType=13 WHERE linkType=1 AND (aNeIp='10.136.253.12' OR zNeIp='10.136.253.12')", sharedFixture: false },
     ...promotedRCounterexamples.filter(c => c.questionId.startsWith('D1-')),
   ],
 };

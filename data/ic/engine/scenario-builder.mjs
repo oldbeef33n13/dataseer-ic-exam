@@ -23,6 +23,15 @@ export class OwnershipLedger {
     this.frozenOwners = new Set();
     this.anomalies = [];
     this.pinnedByRow = new Map();
+    this.storageFcSnapshots = new Map();
+  }
+
+  getStorageFcSnapshot(rowId) {
+    return this.storageFcSnapshots.get(String(rowId)) ?? null;
+  }
+
+  setStorageFcSnapshot(rowId, snapshot) {
+    this.storageFcSnapshots.set(String(rowId), { ...snapshot });
   }
 
   #key(table, rowKey) {
@@ -182,14 +191,19 @@ export class ScenarioBuilder {
     const list = this.rows.get(table);
     if (!list) throw new Error(`[${this.owner}] Unknown table in claim: ${table}`);
     const pk = this.schemaCtx.primaryKey(table);
+    const isFcPairRow = row => table === FC || (table === STO && (row?.deviceType === 'fcswitch' || row?.subClassName === FC));
+    const peerTable = table === FC ? STO : FC;
     let target;
     if (typeof predicateOrRow === 'function') {
-      target = list.find(row => !this.ledger.getEntry(table, row[pk]) && predicateOrRow(row));
+      target = list.find(row => !this.ledger.getEntry(table, row[pk])
+        && (!isFcPairRow(row) || !this.ledger.getEntry(peerTable, row[pk]))
+        && predicateOrRow(row));
       if (!target) {
         // 若存在满足谓词但已被占用的行，给出精确的所有权冲突错误。
         const occupied = list.find(predicateOrRow);
         if (occupied) {
-          const existing = this.ledger.getEntry(table, occupied[pk]);
+          const existing = this.ledger.getEntry(table, occupied[pk])
+            ?? (isFcPairRow(occupied) ? this.ledger.getEntry(peerTable, occupied[pk]) : null);
           throw new OwnershipConflictError(
             `[${this.owner}] cannot claim ${table}.${occupied[pk]} (${reason}): already owned by [${existing.owner}]`,
             { volume: this.owner, table, rowKey: occupied[pk], existingOwner: existing.owner, reason },
@@ -210,6 +224,16 @@ export class ScenarioBuilder {
       }
     }
     this.ledger.claim(table, target[pk], this.owner, reason);
+    if (isFcPairRow(target)) {
+      const peerRow = this.rows.get(peerTable)?.find(row => row.id === target.id);
+      if (!peerRow) {
+        throw new Error(`[${this.owner}] Missing paired ${peerTable} row for ${table}.${target.id}`);
+      }
+      this.ledger.claim(peerTable, peerRow.id, this.owner, reason);
+      const commonCols = this.schemaCtx.storageFcCommonColumns ?? [];
+      const stoRow = table === STO ? target : peerRow;
+      this.ledger.setStorageFcSnapshot(target.id, Object.fromEntries(commonCols.map(col => [col, stoRow[col]])));
+    }
     return target;
   }
 
@@ -295,7 +319,31 @@ export class ScenarioBuilder {
       if (overrides.classification === 'ne.category.olt' && overrides.parentOltResId === undefined) {
         overrides.parentOltResId = '';
       }
-    } else if (table === STO || table === FC) {
+    } else if (table === FC || (table === STO && (overrides.deviceType === 'fcswitch' || overrides.subClassName === FC))) {
+      const capacityCols = ['totalCapacity', 'totalStoragePoolCapacity', 'usedCapacity', 'unUsedCapacity', 'usedCapacityRate'];
+      const stoOverrides = { ...overrides, deviceType: 'fcswitch', subClassName: FC };
+      for (const col of capacityCols) {
+        stoOverrides[col] = Object.hasOwn(rest, col) ? rest[col] : null;
+      }
+      if (!stoOverrides.productmodel && stoOverrides.manufacturer !== undefined) {
+        const mfg = stoOverrides.manufacturer || '华为';
+        stoOverrides.productmodel = `${mfg}-FC-系列A`;
+      }
+      const stoRow = this.schemaCtx.createDefaultRow(STO, this.#nextIndex(STO), stoOverrides);
+      if (overrides.parentResId === undefined) stoRow.parentResId = stoRow.projectId;
+      const commonCols = this.schemaCtx.storageFcCommonColumns ?? [];
+      const commonOverrides = Object.fromEntries(commonCols.map(col => [col, stoRow[col]]));
+      const fcOnlyRest = { ...rest };
+      delete fcOnlyRest.deviceType;
+      delete fcOnlyRest.subClassName;
+      const fcRow = this.schemaCtx.createDefaultRow(FC, this.#nextIndex(FC), { ...fcOnlyRest, ...commonOverrides });
+      this.#issue(STO, stoRow.id);
+      this.#issue(FC, fcRow.id);
+      this.ledger.setStorageFcSnapshot(stoRow.id, commonOverrides);
+      this.rows.get(STO).push(stoRow);
+      this.rows.get(FC).push(fcRow);
+      return table === FC ? fcRow : stoRow;
+    } else if (table === STO) {
       const total = overrides.totalCapacity ?? 20000000;
       const used = overrides.usedCapacity ?? Math.round(total * 0.4);
       const unUsed = overrides.unUsedCapacity ?? (total - used);
@@ -304,23 +352,72 @@ export class ScenarioBuilder {
       overrides.usedCapacity = used;
       overrides.unUsedCapacity = unUsed;
       overrides.usedCapacityRate = overrides.usedCapacityRate ?? (used / total);
-      if (table === STO) {
-        overrides.deviceType = overrides.deviceType ?? 'storage';
-        overrides.subClassName = overrides.subClassName ?? 'EnterpriseStorage';
-        overrides.parentResId = overrides.parentResId ?? overrides.projectId;
-      } else {
-        overrides.deviceType = overrides.deviceType ?? 'fcswitch';
-      }
+      overrides.deviceType = overrides.deviceType ?? 'storage';
+      overrides.subClassName = overrides.subClassName ?? 'EnterpriseStorage';
       if (!overrides.productmodel && overrides.manufacturer !== undefined) {
         const mfg = overrides.manufacturer || '华为';
-        overrides.productmodel = `${mfg}-${table === FC ? 'FC' : '存储'}-系列A`;
+        overrides.productmodel = `${mfg}-存储-系列A`;
       }
+      const row = this.schemaCtx.createDefaultRow(STO, this.#nextIndex(STO), overrides);
+      if (overrides.parentResId === undefined) row.parentResId = row.projectId;
+      this.#issue(STO, row.id);
+      this.rows.get(STO).push(row);
+      return row;
     }
 
     const row = this.schemaCtx.createDefaultRow(table, this.#nextIndex(table), overrides);
     this.#issue(table, row[this.schemaCtx.primaryKey(table)]);
     this.rows.get(table).push(row);
     return row;
+  }
+
+  syncStorageFcPairs() {
+    const commonCols = this.schemaCtx.storageFcCommonColumns ?? [];
+    if (!commonCols.length) return;
+    const stoRows = this.rows.get(STO) ?? [];
+    const fcRows = this.rows.get(FC) ?? [];
+    const fcById = new Map(fcRows.map(row => [row.id, row]));
+    for (const stoRow of stoRows) {
+      if (stoRow.deviceType !== 'fcswitch' && stoRow.subClassName !== FC) continue;
+      const stoEntry = this.ledger.getEntry(STO, stoRow.id);
+      const fcEntry = this.ledger.getEntry(FC, stoRow.id);
+      if (stoEntry?.owner !== this.owner && fcEntry?.owner !== this.owner) continue;
+      if (stoEntry?.owner !== this.owner || fcEntry?.owner !== this.owner) {
+        throw new OwnershipConflictError(
+          `[${this.owner}] mismatched ownership for Storage/FC pair ${stoRow.id}`,
+          { volume: this.owner, table: STO, rowKey: stoRow.id, existingOwner: stoEntry?.owner ?? fcEntry?.owner },
+        );
+      }
+      const fcRow = fcById.get(stoRow.id);
+      if (!fcRow) {
+        throw new Error(`[${this.owner}] Missing FC extension row for ${stoRow.id}`);
+      }
+      let snap = this.ledger.getStorageFcSnapshot(stoRow.id);
+      if (!snap) {
+        snap = Object.fromEntries(commonCols.map(col => [col, stoRow[col]]));
+        this.ledger.setStorageFcSnapshot(stoRow.id, snap);
+      }
+      for (const col of commonCols) {
+        const stoVal = stoRow[col];
+        const fcVal = fcRow[col];
+        const prevVal = snap[col];
+        if (stoVal === fcVal) {
+          snap[col] = stoVal;
+          continue;
+        }
+        const stoChanged = stoVal !== prevVal;
+        const fcChanged = fcVal !== prevVal;
+        if (stoChanged && fcChanged) {
+          throw new Error(
+            `[${this.owner}] Conflicting mutations on ${stoRow.id}.${col}: STO=${String(stoVal)}, FC=${String(fcVal)}`,
+          );
+        }
+        const nextVal = stoChanged ? stoVal : fcVal;
+        stoRow[col] = nextVal;
+        fcRow[col] = nextVal;
+        snap[col] = nextVal;
+      }
+    }
   }
 
   addComponent(table, hostHandle, key, props = {}) {

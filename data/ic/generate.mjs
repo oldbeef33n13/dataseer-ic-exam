@@ -3,7 +3,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { NET, SRV, STO, PON, FC, six } from './engine/device-domains.mjs';
+import { NET, SRV, STO, PON, FC, primaryDomains, siteDomains } from './engine/device-domains.mjs';
 import { checkExamCoverage } from './coverage.mjs';
 import { openBaseSnapshot } from './engine/base-snapshot.mjs';
 import { generateBackground } from './engine/background.mjs';
@@ -20,10 +20,11 @@ import {
   loadCatalog,
   loadModel,
   quote,
+  wire,
   validateOptions,
 } from './engine/schema.mjs';
 import { resolveVolumes, sharedBaseline } from './exams/registry.mjs';
-import { alarmEvent, alarmFamilies, alarmFields, alarmProfile } from './icloud-alarm-profiles.mjs';
+import { alarmEvent, alarmFamilies, alarmFields, alarmProfile, systemAlarmProfile } from './icloud-alarm-profiles.mjs';
 import { createAvailability } from './icloud-availability.mjs';
 import { categoryRandom } from './icloud-category-profiles.mjs';
 import { createKpiWaves } from './kpi-waveforms.mjs';
@@ -186,7 +187,7 @@ function fastIso(ms) {
   return `${date}T${time}Z`;
 }
 
-const deviceFamilies = [NET, SRV, STO, PON, FC];
+const deviceFamilies = siteDomains;
 
 function buildDeviceLookup(rows) {
   const map = new Map();
@@ -324,10 +325,17 @@ function deriveRelationsAndPorts({ model, schemaCtx, rows, tier0Counts, hooks, l
     row.projectId = port.projectId;
   });
 
-  // 存储设备 parentResId 默认同步至 projectId
+  // 存储设备 parentResId 默认同步至 projectId，并同步 fcswitch 配对的 FC 扩展行
+  const fcById = new Map((rows.get(FC) ?? []).map(row => [row.id, row]));
   for (const storage of rows.get(STO)) {
     if (!isPinned(STO, storage, 'parentResId')) {
       storage.parentResId = storage.projectId;
+    }
+    if (storage.deviceType === 'fcswitch') {
+      const fcRow = fcById.get(storage.id);
+      if (fcRow && !isPinned(FC, fcRow, 'parentResId')) {
+        fcRow.parentResId = storage.parentResId;
+      }
     }
   }
 
@@ -538,6 +546,7 @@ function generateDatabase(options, model, buildingBase = false) {
         availability,
         options,
       });
+      baselineBuilder.syncStorageFcPairs();
       ledger.freezeOwner(sharedBaseline.id);
     }
 
@@ -566,6 +575,7 @@ function generateDatabase(options, model, buildingBase = false) {
           availability,
           options,
         });
+        volBuilder.syncStorageFcPairs();
         ledger.assertNoUnauthorizedMutations(rows, volume.id, before, schemaCtx.primaryKey);
       } catch (err) {
         if (err instanceof OwnershipConflictError) throw err;
@@ -677,20 +687,14 @@ function generateDatabase(options, model, buildingBase = false) {
     }
 
     let tier0Seq = 0;
-    const combinedOwners = table === 'StorageDeviceKPI'
-      ? [...owners.map((o, i) => ({ owner: o, stableIdx: i < t0OwnerCount ? i : (hash32(o.id) & 0x7fffffff) })),
-        ...rows.get(FC).map((o, i) => ({
-          owner: o,
-          stableIdx: i < (tier0Counts.get(FC) ?? 0) ? (t0OwnerCount + i) : (hash32(o.id) & 0x7fffffff),
-        }))]
-      : owners.map(o => {
-        // Tier-0 成员按行身份判定而非行位置：端口表重建后，Tier-0 的非以太网设备不占端口，
-        // 位置与 Tier-0 计数不再对应。Tier-0 序列取其内部序号，其余序列按 id 哈希，
-        // 启用的卷不同不影响既有序列的下标
-        const isTier0 = tier0Rows.get(ownerTable).has(o);
-        const stableIdx = isTier0 ? tier0Seq++ : (hash32(o.id ?? o.resId ?? o.slotNativeId) & 0x7fffffff);
-        return { owner: o, stableIdx };
-      });
+    const combinedOwners = owners.map(o => {
+      // Tier-0 成员按行身份判定而非行位置：端口表重建后，Tier-0 的非以太网设备不占端口，
+      // 位置与 Tier-0 计数不再对应。Tier-0 序列取其内部序号，其余序列按 id 哈希，
+      // 启用的卷不同不影响既有序列的下标
+      const isTier0 = tier0Rows.get(ownerTable).has(o);
+      const stableIdx = isTier0 ? tier0Seq++ : (hash32(o.id ?? o.resId ?? o.slotNativeId) & 0x7fffffff);
+      return { owner: o, stableIdx };
+    });
 
     const baseRows = rows.get(table);
     const list = combinedOwners.map(({ owner, stableIdx }, idx) => {
@@ -715,21 +719,25 @@ function generateDatabase(options, model, buildingBase = false) {
 
   const seriesGaps = [];
   if (storageGapHours) {
-    rows.get('StorageDeviceKPI').forEach((row, index) => {
-      if (index < (tier0Counts.get(STO) ?? resources) && [2, 11].includes(index)) {
-        seriesGaps.push({
-          table: 'StorageDeviceKPI',
-          resId: row.resId,
-          endExclusive: iso(anchorMs - storageGapHours * 3600000),
-        });
-      }
-    });
+    const storageArrays = rows.get(STO).filter(row => tier0Rows.get(STO).has(row) && row.deviceType !== 'fcswitch');
+    const gapIndices = storageArrays.length > 11 ? [2, 11]
+      : storageArrays.length > 3 ? [2, storageArrays.length - 1]
+      : [1, 2];
+    for (const idx of gapIndices) {
+      const target = storageArrays[idx];
+      if (!target) continue;
+      seriesGaps.push({
+        table: 'StorageDeviceKPI',
+        resId: target.id,
+        endExclusive: iso(anchorMs - storageGapHours * 3600000),
+      });
+    }
   }
   const gapEnds = new Map(seriesGaps.map(gap => [gap.resId, Date.parse(gap.endExclusive)]));
 
   // 阶段 6：生成告警（Tier-0 背景告警仅遍历 Tier-0 资产集合 + 统一告警工厂物化 Tier-1/Tier-2）
   const identities = new Map();
-  for (const family of deviceFamilies) {
+  for (const family of primaryDomains) {
     for (const row of rows.get(family)) identities.set(row.id, row);
   }
   const availabilityIdentity = (row, table, index) => {
@@ -743,11 +751,12 @@ function generateDatabase(options, model, buildingBase = false) {
     return alarmRngState / 4294967296;
   };
 
+  const metypeValues = schemaCtx.enums.get('T_CURRENT_ALARM.METYPE') ?? [];
   const ltpRows = rows.get('EnterpriseNetworkLTP');
   const alarmTemplates = rows.get('T_CURRENT_ALARM');
-  const alarmAssets = new Map(Object.keys(alarmFamilies).map(family => [
+  const alarmAssets = new Map(primaryDomains.map(family => [
     family,
-    rows.get(family).slice(0, tier0Counts.get(family)).map(owner => alarmProfile(family, owner, ltpRows)),
+    rows.get(family).slice(0, tier0Counts.get(family)).map(owner => alarmProfile(family, owner, ltpRows, { metypeValues })),
   ]));
 
   const alarms = [];
@@ -756,13 +765,13 @@ function generateDatabase(options, model, buildingBase = false) {
     const end = Math.min(anchorMs, day + 86400000);
     const weekday = ![0, 6].includes(new Date(day).getUTCDay());
     const volume = resources * alarmsPerResourcePerDay;
-    const count = Math.max(six.length, Math.round(volume * (weekday ? 1.1 : 0.8)
+    const count = Math.max(primaryDomains.length, Math.round(volume * (weekday ? 1.1 : 0.8)
       * (1 + 0.18 * Math.sin(dayIndex * 0.8) + (dayIndex % 13 === 4 ? 0.35 : 0))));
     for (let slot = 0; slot < count; slot++) {
       const row = { ...alarmTemplates[slot % alarmTemplates.length] };
-      const index = (Math.floor(slot / six.length) + dayIndex * 5) % resources;
+      const index = (Math.floor(slot / primaryDomains.length) + dayIndex * 5) % resources;
       const eventIndex = alarms.length;
-      const family = six[slot % six.length];
+      const family = primaryDomains[slot % primaryDomains.length];
       const owner = rows.get(family)[index];
       const { ports, ...profile } = alarmAssets.get(family)[index];
       Object.assign(row, profile);
@@ -785,7 +794,6 @@ function generateDatabase(options, model, buildingBase = false) {
       const metricTable = {
         [SRV]: 'ServerDeviceKPI',
         [STO]: 'StorageDeviceKPI',
-        [FC]: 'StorageDeviceKPI',
         [PON]: 'PonDeviceKPI',
       }[family] ?? 'NetworkDeviceKPI';
       const load = waves(metricTable, metricTable === 'StorageDeviceKPI' ? 'cpuusage' : 'cpuUsage', index).at(occur).load;
@@ -809,19 +817,33 @@ function generateDatabase(options, model, buildingBase = false) {
     }
   }
 
+  // Keep device events intact. Use the existing event clock and tenant for
+  // one independent system event per published spelling.
+  const system = schemaCtx.enumDefinitions.get('T_CURRENT_ALARM.MECATEGORY')?.find(v => v.id === 'System');
+  if (alarms.length && system) {
+    const source = alarms.at(-1);
+    for (const category of system.wires.map(wire)) {
+      const { ports, ...profile } = systemAlarmProfile(category);
+      alarms.push({ ...source, ...profile, CSN: alarms.length + 1 });
+    }
+  }
+
   // 统一告警工厂物化 Tier-1 / Tier-2 增量告警
+  const stoById = new Map(rows.get(STO).map(row => [row.id, row]));
   const familyByOwner = new Map();
-  for (const family of Object.keys(alarmFamilies)) {
+  for (const family of [...primaryDomains, FC]) {
     for (const owner of rows.get(family)) familyByOwner.set(owner, family);
   }
   const tenantNameById = new Map(rows.get('V_TENANT').map(t => [t.REL_TENANT_ID, t.TENANT_NAME]));
   const siteNameById = new Map(rows.get('V_SITE').map(s => [s.SITE_ID, s.NAME]));
   for (const spec of hooks.addedAlarms) {
-    const family = familyByOwner.get(spec.ownerHandle);
-    if (!family) throw new Error(`[${spec.owner}] Unknown alarm owner handle`);
-    const expectedCategory = alarmFamilies[family];
+    const rawFamily = familyByOwner.get(spec.ownerHandle);
+    if (!rawFamily) throw new Error(`[${spec.owner}] Unknown alarm owner handle`);
+    const resolvedFamily = rawFamily === FC ? STO : rawFamily;
+    const resolvedOwner = rawFamily === FC ? (stoById.get(spec.ownerHandle.id) ?? spec.ownerHandle) : spec.ownerHandle;
+    const expectedCategory = alarmFamilies[resolvedFamily];
     const template = alarms.find(a => a.MECATEGORY === expectedCategory) ?? alarmTemplates[0];
-    const { ports, ...profile } = alarmProfile(family, spec.ownerHandle, ltpRows);
+    const { ports, ...profile } = alarmProfile(resolvedFamily, resolvedOwner, ltpRows, { metypeValues });
     const occur = anchorMs + spec.occurOffsetMs;
     const clear = spec.cleared ? anchorMs + (spec.clearOffsetMs ?? (spec.occurOffsetMs + 2000)) : 0;
     const acked = spec.acked ?? 1;
@@ -846,11 +868,11 @@ function generateDatabase(options, model, buildingBase = false) {
       CLEARTIME: clear,
       ENDUTC: clear,
       COMMENTUTC: acked ? Math.min(anchorMs - 1, occur + 1000) : 0,
-      TENANT: tenantNameById.get(spec.ownerHandle.tenantId) ?? '',
-      LOCATION: siteNameById.get(spec.ownerHandle.projectId) ?? spec.ownerHandle.name,
+      TENANT: tenantNameById.get(resolvedOwner.tenantId) ?? '',
+      LOCATION: siteNameById.get(resolvedOwner.projectId) ?? resolvedOwner.name,
     };
     if (spec.name === 'Route Change') row.PROBABLECAUSE = '路由配置发生变更';
-    if (spec.serial) row.MEDN = spec.ownerHandle.sn;
+    if (spec.serial) row.MEDN = resolvedOwner.sn;
     if (spec.moi && ports.length) row.MOI = spec.moi;
     alarms.push(row);
   }

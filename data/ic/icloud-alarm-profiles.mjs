@@ -4,7 +4,7 @@ import { NET, SRV, STO, PON, FC, COL, alarmMednColumns } from './engine/device-d
 export const alarmFamilies = {
   [NET]: 'NetworkElement', [SRV]: 'PhysicalServer',
   [STO]: 'HuaweiStorageDevice', [PON]: 'EntPonElement',
-  [FC]: 'FCSwitchDevice', [COL]: 'CollaborationElement',
+  [FC]: 'HuaweiStorageDevice', [COL]: 'CollaborationElement',
 };
 const networkTypes = {
   Lsw:'Switch', Wac:'WirelessController', Router:'Router', Firewall:'Firewall', Ap:'AccessPoint',
@@ -14,18 +14,47 @@ const networkTypes = {
   fitap: 'AccessPoint', tianguan: 'SecurityGateway', printer: 'Printer',
   ups: 'UPS', lb: 'LoadBalancer', others: 'Other',
 };
-export function alarmProfile(family, owner, ports) {
-  const type = family === NET ? networkTypes[owner.typeId] : owner.classification ?? ({[STO]: 'HuaweiStorage', [FC]: 'FcSwitch'})[family];
+export function alarmProfile(family, owner, ports, { metypeValues } = {}) {
+  let type;
+  if (family === NET) {
+    type = networkTypes[owner.typeId];
+  } else if (family === STO || family === FC) {
+    const isFc = family === FC || owner.deviceType === 'fcswitch' || owner.subClassName === FC;
+    const candidate = isFc ? (owner.subClassName ?? FC) : owner.subClassName;
+    const metypeSet = metypeValues instanceof Set ? metypeValues : Array.isArray(metypeValues) ? new Set(metypeValues) : null;
+    if (metypeSet && candidate && metypeSet.has(candidate)) {
+      type = candidate;
+    } else {
+      type = isFc ? 'FcSwitch'
+        : ['SmisStorageDevice', 'HPEStorageDevice', 'VSPStorageDevice'].includes(owner.subClassName) ? 'ThirdPartyStorage'
+        : 'HuaweiStorage';
+    }
+  } else {
+    type = owner.classification;
+  }
   if (!type) throw new Error(`Missing alarm secondary class: ${family}/${owner.id}`);
   return { MEDN: owner[alarmMednColumns[family][0]], MENAME: owner.name, TENANTID: owner.tenantId,
     STREXT13: owner.projectId,
     PRODUCTNAME: owner.productName ?? owner.productmodel ?? '',
     MECATEGORY: alarmFamilies[family], METYPE: type,
-    ports: ports.filter(port => port.refParentNE === owner.id) };
+    ports: family === NET ? ports.filter(port => port.refParentNE === owner.id) : [] };
+}
+
+export function systemAlarmProfile(category) {
+  return {
+    MECATEGORY: category, MEDN: null, MENAME: null, METYPE: null, PRODUCTNAME: null,
+    STREXT8: null, STREXT13: null, LOCATION: '管理系统', MOI: '',
+    ...alarmFields('系统服务响应超时'), ports: [],
+  };
 }
 
 // Device-level monitoring scenarios; these names are synthetic alarm definitions,
 // not a copy of any manufacturer's alarm catalog. No fictitious component ID.
+const fcSwitchEvents = [
+  'Fabric 配置冲突', 'FC 域 ID 冲突', 'FC 名称服务异常', 'Zone 配置不一致',
+  'FC 登录失败次数过多', 'FC 信用耗尽', 'Fabric 拓扑频繁变化', 'FC 拥塞持续',
+  'FC 管理服务异常', 'FC 路由异常', 'Fabric 合并失败', 'FC 配置备份失败',
+];
 const familyEvents = {
   NetworkElement: ['配置保存失败', '配置一致性异常', '管理通道不可达', 'SNMP 采集超时',
     '路由表容量告警', 'MAC 地址表容量告警', 'ARP 表容量告警', '广播流量异常',
@@ -36,9 +65,6 @@ const familyEvents = {
   [alarmFamilies[STO]]: ['存储池容量不足', '存储池性能下降', '存储读时延过高', '存储写时延过高',
     '存储缓存使用率过高', '存储控制服务异常', '存储管理通道异常', '存储快照空间不足',
     '存储复制链路异常', '存储数据同步滞后', '存储冗余保护降级', '存储后台巡检异常'],
-  [alarmFamilies[FC]]: ['Fabric 配置冲突', 'FC 域 ID 冲突', 'FC 名称服务异常', 'Zone 配置不一致',
-    'FC 登录失败次数过多', 'FC 信用耗尽', 'Fabric 拓扑频繁变化', 'FC 拥塞持续',
-    'FC 管理服务异常', 'FC 路由异常', 'Fabric 合并失败', 'FC 配置备份失败'],
   CollaborationElement: ['会议注册失败', '会议呼叫建立失败', '会议异常中断', '视频画面冻结',
     '视频丢包率过高', '音频丢包率过高', '音频抖动过大', '会议媒体时延过高',
     '会议终端认证失败', '视频输入信号丢失', '会议服务不可达', '会议终端配置下发失败'],
@@ -64,8 +90,11 @@ export function alarmEvent(profile, load, offline, draw, variantDraw = 0) {
   const events = passive ? [] : [['设备温度过高', 1], ['设备短时离线', offline ? 20 : 0.15]];
   if (compute) events.push(['CPU 利用率过高', 0.2 + load * 3], ['内存使用率过高', 0.2 + load * 2]);
   if (profile.ports.length) events.push(['链路质量下降', 1], ['端口错误率升高', 0.5 + load]);
+  const isFcProfile = ['FcSwitch', FC].includes(profile.METYPE);
   const specific = specializedEvents[profile.METYPE]
-    ?? (profile.MECATEGORY === alarmFamilies[PON] ? ponEvents[profile.METYPE] : familyEvents[profile.MECATEGORY]);
+    ?? (profile.MECATEGORY === alarmFamilies[PON] ? ponEvents[profile.METYPE]
+      : isFcProfile ? fcSwitchEvents
+      : familyEvents[profile.MECATEGORY]);
   if (!specific) throw new Error(`Missing alarm scenarios: ${profile.MECATEGORY}/${profile.METYPE}`);
   // A group has a fixed total weight; adding names does not crowd out the
   // load-dependent CPU/memory scenarios. Independent draw selects its variant.
@@ -86,6 +115,7 @@ const eventTypes = new Map([
   ['链路质量下降', 4],
   ['端口错误率升高', 4],
   ['SNMP 采集超时', 1],
+  ['系统服务响应超时', 1],
   ['服务器管理接口不可达', 1],
   ['OLT 管理通道异常', 1],
   ['存储缓存使用率过高', 18],

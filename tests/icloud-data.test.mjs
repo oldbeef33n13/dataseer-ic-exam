@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { generate, loadModel, validate } from '../data/ic/generate.mjs';
-import { COL, FC, NET, PON, SRV, alarmMednColumns, six } from '../data/ic/engine/device-domains.mjs';
+import { COL, FC, NET, PON, SRV, STO, alarmMednColumns, primaryDomains } from '../data/ic/engine/device-domains.mjs';
+import { storageFcCommonColumns } from '../data/ic/engine/schema.mjs';
 import { networkDeviceCategory, tenantPresentation } from '../data/ic/icloud-category-profiles.mjs';
 import { createAvailability } from '../data/ic/icloud-availability.mjs';
 import { hasValidationFailures } from '../data/ic/validate.mjs';
@@ -137,25 +138,78 @@ test('校验器识别越界指标与错误归属', () => {
   }
 });
 
-test('存储容量与告警字段一致', () => {
-  for (const table of ['HuaweiStorageDevice', 'FCSwitchDevice']) {
-    const range = db.prepare(`SELECT min(usedCapacityRate) lo, max(usedCapacityRate) hi,
-      count(DISTINCT usedCapacityRate) n FROM "${table}"`).get();
-    assert.ok(range.lo >= 0.1 && range.hi <= 0.9, `${table}: capacity utilization is a fraction`);
-    assert.equal(range.n, options.resources);
-    assert.equal(db.prepare(`SELECT count(*) n FROM "${table}" WHERE totalCapacity<=0
-      OR usedCapacity<0 OR unUsedCapacity<0 OR abs(totalCapacity-usedCapacity-unUsedCapacity)>0.001
-      OR usedCapacity>totalStoragePoolCapacity OR abs(usedCapacityRate-usedCapacity/totalCapacity)>0.000001`).get().n, 0);
-    db.exec('SAVEPOINT invalid_capacity_ratio');
-    try {
-      db.exec(`UPDATE "${table}" SET usedCapacityRate=50 WHERE rowid=1`);
-      const checks = validate(db, model, first.tables);
-      assert.ok(checks.invalidMetricScenarios.some(item => item.table === table && item.invalid === 1),
-        `${table}: validator rejects percentage-scale capacity utilization`);
-    } finally {
-      db.exec('ROLLBACK TO invalid_capacity_ratio; RELEASE invalid_capacity_ratio');
+test('存储容量、FC 子集双射与告警字段一致', () => {
+  const storageArraysCount = db.prepare(`SELECT count(*) n FROM "${STO}" WHERE deviceType='storage'`).get().n;
+  const range = db.prepare(`SELECT min(usedCapacityRate) lo, max(usedCapacityRate) hi,
+    count(DISTINCT usedCapacityRate) n FROM "${STO}" WHERE deviceType='storage'`).get();
+  assert.ok(range.lo >= 0.1 && range.hi <= 0.9, `${STO}: capacity utilization is a fraction`);
+  assert.equal(range.n, storageArraysCount);
+  assert.equal(db.prepare(`SELECT count(*) n FROM "${STO}" WHERE deviceType='storage' AND (totalCapacity IS NULL OR totalCapacity<=0
+    OR usedCapacity IS NULL OR usedCapacity<0 OR unUsedCapacity IS NULL OR unUsedCapacity<0
+    OR abs(totalCapacity-usedCapacity-unUsedCapacity)>0.001
+    OR usedCapacity>totalStoragePoolCapacity OR abs(usedCapacityRate-usedCapacity/totalCapacity)>0.000001)`).get().n, 0);
+
+  db.exec('SAVEPOINT invalid_capacity_ratio');
+  try {
+    db.exec(`UPDATE "${STO}" SET usedCapacityRate=50 WHERE deviceType='storage' AND rowid=(SELECT min(rowid) FROM "${STO}" WHERE deviceType='storage')`);
+    const checks = validate(db, model, first.tables);
+    assert.ok(checks.invalidMetricScenarios.some(item => item.table === STO && item.invalid === 1),
+      `${STO}: validator rejects percentage-scale capacity utilization`);
+  } finally {
+    db.exec('ROLLBACK TO invalid_capacity_ratio; RELEASE invalid_capacity_ratio');
+  }
+
+  // STO[fcswitch] 与 FC 1:1 双射、24 个公共列一致且 5 个容量列均为 NULL
+  const commonCols = storageFcCommonColumns(model);
+  assert.equal(commonCols.length, 24);
+  const stoFcRows = db.prepare(`SELECT * FROM "${STO}" WHERE deviceType='fcswitch' ORDER BY id`).all();
+  const fcRows = db.prepare(`SELECT * FROM "${FC}" ORDER BY id`).all();
+  assert.ok(fcRows.length >= 3 && fcRows.length < options.resources);
+  assert.deepEqual(fcRows.map(r => r.id), stoFcRows.map(r => r.id));
+  const capacityCols = ['totalCapacity', 'totalStoragePoolCapacity', 'usedCapacity', 'unUsedCapacity', 'usedCapacityRate'];
+  for (let i = 0; i < fcRows.length; i++) {
+    assert.equal(stoFcRows[i].subClassName, FC);
+    assert.equal('deviceType' in fcRows[i], false);
+    assert.equal('subClassName' in fcRows[i], false);
+    for (const col of commonCols) {
+      assert.equal(fcRows[i][col], stoFcRows[i][col], `Common column mismatch on ${fcRows[i].id}.${col}`);
+    }
+    for (const col of capacityCols) {
+      assert.equal(stoFcRows[i][col], null);
+      assert.equal(fcRows[i][col], null);
     }
   }
+
+  // FC 交换机告警归属 HuaweiStorageDevice，且绝不触发存储池告警
+  const fcAlarms = db.prepare(`SELECT a.CSN, a.MECATEGORY, a.METYPE, a.ALARMNAME
+    FROM T_CURRENT_ALARM a JOIN "${FC}" f ON a.MEDN=f.id`).all();
+  assert.ok(fcAlarms.length > 0, 'Small fixture must still generate FC switch alarms');
+  assert.ok(fcAlarms.every(a => a.MECATEGORY === 'HuaweiStorageDevice' && ['FcSwitch', FC].includes(a.METYPE)));
+  assert.equal(fcAlarms.some(a => a.ALARMNAME.startsWith('存储')), false);
+
+  // 破坏公共列一致性或制造孤立行时 validate.mjs 能精确拦截
+  db.exec('SAVEPOINT invalid_fc_subset_mismatch');
+  try {
+    db.exec(`UPDATE "${FC}" SET name='Tampered-FC' WHERE rowid=1`);
+    const checks = validate(db, model, first.tables);
+    assert.ok(checks.invalidStorageFcSubset.some(item => item.reason === 'common-column-mismatch' && item.column === 'name'));
+    assert.equal(hasValidationFailures(checks), true);
+  } finally {
+    db.exec('ROLLBACK TO invalid_fc_subset_mismatch; RELEASE invalid_fc_subset_mismatch');
+  }
+
+  db.exec('SAVEPOINT invalid_fc_subset_orphan');
+  try {
+    const fcId = fcRows[0].id;
+    db.prepare(`DELETE FROM "${STO}" WHERE id=?`).run(fcId);
+    const modifiedCounts = { ...first.tables, [STO]: first.tables[STO] - 1 };
+    const checks = validate(db, model, modifiedCounts);
+    assert.ok(checks.invalidStorageFcSubset.some(item => item.id === fcId && item.reason === 'orphan-fc-row'));
+    assert.equal(hasValidationFailures(checks), true);
+  } finally {
+    db.exec('ROLLBACK TO invalid_fc_subset_orphan; RELEASE invalid_fc_subset_orphan');
+  }
+
   assert.equal(db.prepare("SELECT count(DISTINCT SEVERITY) n FROM T_CURRENT_ALARM").get().n, 4);
   assert.ok(db.prepare("SELECT count(*) n FROM T_CURRENT_ALARM WHERE ALARMNAME='CPU 利用率过高'").get().n > 0);
   assert.equal(db.prepare("SELECT count(*) n FROM T_CURRENT_ALARM WHERE METYPE LIKE 'METYPE-%' OR MOI LIKE 'MOI-%'").get().n, 0);
@@ -214,13 +268,14 @@ test('采样窗口、粒度与跨表资源关联', () => {
     WHERE k.parentId!=p.refParentNE OR k.interfaceName!=p.name OR k.tenantId!=p.tenantId`).get().n, 0);
   assert.ok(db.prepare(`SELECT count(*) n FROM EntPonElement WHERE classification='ne.category.pon.onu'`).get().n
     > db.prepare(`SELECT count(*) n FROM EntPonElement WHERE classification='ne.category.olt'`).get().n);
-  const assetUnion = ['EntNetworkElementView','PhysicalServerView','HuaweiStorageDevice','EntPonElement','FCSwitchDevice','EntCollaborationElement']
-    .flatMap(t=>[`SELECT id FROM "${t}"`,`SELECT sn FROM "${t}"`]).join(' UNION ALL ');
-  assert.equal(db.prepare(`SELECT count(*) n FROM T_CURRENT_ALARM a WHERE NOT EXISTS (SELECT 1 FROM (${assetUnion}) d WHERE d.id=a.MEDN)`).get().n, 0);
+  const assetUnion = primaryDomains
+    .flatMap(t => [`SELECT id FROM "${t}"`, `SELECT sn FROM "${t}"`]).join(' UNION ALL ');
+  assert.equal(db.prepare(`SELECT count(*) n FROM T_CURRENT_ALARM a WHERE a.MEDN IS NOT NULL AND NOT EXISTS (SELECT 1 FROM (${assetUnion}) d WHERE d.id=a.MEDN)`).get().n, 0);
   assert.equal(db.prepare('SELECT max(ts) t FROM NetworkDeviceKPI').get().t, '2026-10-03T11:00:00.000Z');
-  for (const family of ['HuaweiStorageDevice', 'FCSwitchDevice']) {
-    const populations = db.prepare(`SELECT d.id, count(k.ts) n FROM ${family} d LEFT JOIN StorageDeviceKPI k ON k.resId=d.id GROUP BY d.id`).all();
-    assert.equal(populations.length, 12);
+  const fcCount = db.prepare(`SELECT count(*) n FROM "${FC}"`).get().n;
+  for (const [family, expectedCount] of [[STO, options.resources], [FC, fcCount]]) {
+    const populations = db.prepare(`SELECT d.id, count(k.ts) n FROM "${family}" d LEFT JOIN StorageDeviceKPI k ON k.resId=d.id GROUP BY d.id`).all();
+    assert.equal(populations.length, expectedCount);
     assert.ok(populations.every(row => row.n >= 43 && row.n <= 48), `${family}: every resource needs a populated series with bounded missing observations`);
   }
   assert.ok(db.prepare('SELECT avg(cpuUsage) value FROM NetworkDeviceKPI WHERE resId=? AND ts<?').get('EntNetworkElementView-0001', '2026-10-02T12:00:00.000Z').value
@@ -361,7 +416,7 @@ test('校验器识别时间格式和非法枚举', () => {
 test('告警仅能用模型定义的设备标识关联', () => {
   const updateMedn = db.prepare('UPDATE T_CURRENT_ALARM SET MEDN=? WHERE CSN=?');
   const rejected = new Map();
-  for (const table of six) {
+  for (const table of primaryDomains) {
     const [defaultColumn, fallback] = alarmMednColumns[table];
     const alternateColumn = defaultColumn === 'id' ? 'sn' : 'id';
     const alarm = db.prepare(`SELECT a.CSN, a.MEDN AS original, d."${alternateColumn}" AS alternate
@@ -378,10 +433,13 @@ test('告警仅能用模型定义的设备标识关联', () => {
 });
 
 test('同一设备的 ID 与序列号可以相等', () => {
-  db.exec(`UPDATE "${FC}" SET sn=id WHERE rowid=1`);
+  const targetId = db.prepare(`SELECT id FROM "${FC}" WHERE rowid=1`).get().id;
+  db.prepare(`UPDATE "${STO}" SET sn=id WHERE id=?`).run(targetId);
+  db.prepare(`UPDATE "${FC}" SET sn=id WHERE id=?`).run(targetId);
   const checks = validate(db, model, first.tables);
   assert.deepEqual(checks.duplicateDeviceIdentifiers, []);
   assert.deepEqual(checks.invalidAlarmProfiles, []);
+  assert.deepEqual(checks.invalidStorageFcSubset, []);
   assert.equal(hasValidationFailures(checks), false);
 });
 
@@ -397,10 +455,18 @@ test('重复 ID、重复序列号及 ID 与序列号冲突均定位到设备', (
     [value, devices.map(device => device.table)])), {
     [network.id]: [NET, PON],
     [network.sn]: [NET, SRV],
-    [fcAlarm.id]: [FC, COL],
+    [fcAlarm.id]: [STO, COL],
   });
   assert.ok(checks.invalidAlarmProfiles.includes(fcAlarm.CSN));
   assert.equal(hasValidationFailures({ ...first.checks, duplicateDeviceIdentifiers: checks.duplicateDeviceIdentifiers }), true);
+});
+
+test('系统告警按契约覆盖两种来源编码，均无主设备', () => {
+  const rows = db.prepare(`SELECT MECATEGORY, MEDN, METYPE FROM T_CURRENT_ALARM WHERE MEDN IS NULL ORDER BY MECATEGORY`).all();
+  assert.deepEqual(rows.map(row => row.MECATEGORY), ['SystemService','system']);
+  assert.ok(rows.every(row => row.METYPE === null));
+  const {CSN} = db.prepare(`UPDATE T_CURRENT_ALARM SET MEDN='fake' WHERE MECATEGORY='system' RETURNING CSN`).get();
+  assert.ok(validate(db, model, first.tables).invalidAlarmProfiles.includes(CSN));
 });
 
 test('校验器定位 FC 设备与站点的租户差异', () => {
@@ -418,7 +484,9 @@ test('缺失存储设备指标时定位关联告警', () => {
   db.prepare("UPDATE StorageDeviceKPI SET resId='missing-owner' WHERE resId=?").run(fcAlarm.id);
   const missing = validate(db, model, first.tables);
   assert.ok(missing.missingCpuSeries.some(row => row.id === fcAlarm.id));
-  assert.ok(missing.alarmsWithoutCpuSamples.some(row => row.CSN === fcAlarm.CSN && row.MEDN === fcAlarm.id));
+  const matches = missing.alarmsWithoutCpuSamples.filter(row => row.CSN === fcAlarm.CSN && row.MEDN === fcAlarm.id);
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].resource, STO);
 });
 
 test('校验器识别功耗与告警时序异常', () => {

@@ -7,7 +7,7 @@ const d6 = n => `D6-${String(n).padStart(3, '0')}`;
 // 稳定/抖动等分层跨种子与锚点确定。
 export default {
   id: 'D6',
-  questionCount: 19,
+  questionCount: 20,
   dependsOn: ['shared-baseline'],
 
   build(ctx) {
@@ -115,6 +115,14 @@ export default {
       builder.overrideMetric(srv, 'ServerDeviceKPI', 'averagePower', () => watts - 40);
       builder.overrideMetric(srv, 'ServerDeviceKPI', 'peakPower', () => watts + 80);
     }
+
+    // 12. #43-32：昨天 06:30–14:30 接收速率 > 100（byte/s）前 10 端口阈值分层设备（不干扰 D6-接口-01）
+    const rxThresholdDev = builder.addDevice(NET, 'rx-threshold-01', { ...swBase, name: 'D6-阈值接口-01', ports: 4 });
+    const rxRates = { 1: 500, 2: 400, 3: 300, 4: 50 };
+    for (const port of [1, 2, 3, 4]) {
+      builder.overrideMetric({ id: `EnterpriseNetworkLTP-${rxThresholdDev.id}-p${port}` }, 'NetworkDeviceInterfaceKPI',
+        'ifHCInOctetsSpeed', () => rxRates[port]);
+    }
   },
 
   registerWitnesses(w, sql) {
@@ -199,6 +207,17 @@ export default {
 
     // R20261207 收口升格题（017–019）
     registerPromotedRWitnesses(w, sql, 'D6');
+
+    // I #43-32 昨天固定时段接收速率 > 100 的前 10 个端口（020）
+    w.add(d6(20), `SELECT k.resId ${ifJoin} WHERE d.name='D6-阈值接口-01' AND ${window(yesterdayMorning, yesterdayAfternoon)}
+      AND k.ifHCInOctetsSpeed IS NOT NULL GROUP BY k.resId HAVING AVG(k.ifHCInOctetsSpeed) > 100
+      ORDER BY AVG(k.ifHCInOctetsSpeed) DESC, k.resId ASC LIMIT 10`, 3,
+      '固定日内时段（昨天 06:30–14:30）端口实体去重降序 Top10：按端口窗口均值 AVG(ifHCInOctetsSpeed) > 100（原始 byte/s 刻度，不换算 MB/s），并列按接口 ID 升序次键');
+    w.extra(d6(20), `SELECT k.resId ${ifJoin} WHERE d.name='D6-阈值接口-01' AND ${window(yesterdayMorning, yesterdayAfternoon)}
+      AND k.ifHCInOctetsSpeed IS NOT NULL GROUP BY k.resId HAVING AVG(k.ifHCInOctetsSpeed) <= 100`, 1);
+    w.extra(d6(20), `SELECT k.resId ${ifJoin} WHERE ${window(yesterdayMorning, yesterdayAfternoon)}
+      AND k.ifHCInOctetsSpeed IS NOT NULL GROUP BY k.resId HAVING AVG(k.ifHCInOctetsSpeed) > 100
+      ORDER BY AVG(k.ifHCInOctetsSpeed) DESC, k.resId ASC LIMIT 10`, 10);
   },
 
   counterexamples: [
@@ -214,5 +233,6 @@ export default {
     { questionId: d6(11), checkIndex: 0, sql: `UPDATE NetworkDeviceInterfaceKPI SET ifHCInOctetsSpeed=1000000 WHERE resId IN (SELECT id FROM EnterpriseNetworkLTP WHERE refParentNE=(SELECT id FROM ${NET} WHERE name='D6-接口-01') AND (id LIKE '%-p2' OR id LIKE '%-p3' OR id LIKE '%-p4'))`, sharedFixture: false },
     { questionId: d6(15), checkIndex: 0, sql: `UPDATE ServerDeviceKPI SET systemPower=NULL WHERE resId IN (SELECT id FROM ${SRV} WHERE name LIKE 'D6-功率%')`, sharedFixture: true },
     { questionId: d6(15), checkIndex: 1, sql: `UPDATE ServerDeviceKPI SET systemPower=100 WHERE resId=(SELECT id FROM ${SRV} WHERE name='D6-功率高-01')`, sharedFixture: true },
+    { questionId: d6(20), checkIndex: 0, sql: `UPDATE NetworkDeviceInterfaceKPI SET ifHCInOctetsSpeed=50 WHERE resId IN (SELECT id FROM EnterpriseNetworkLTP WHERE refParentNE=(SELECT id FROM ${NET} WHERE name='D6-阈值接口-01'))`, sharedFixture: false },
   ],
 };

@@ -373,7 +373,8 @@ export default {
     { questionId: c6(9), checkIndex: 0, sql: "DELETE FROM V_SITE WHERE NAME='C6-空载站点'", sharedFixture: false },
     { questionId: c6(7), checkIndex: 1, sql: `UPDATE ${NET} SET manufacturer='新华三' WHERE name='C6-单厂商-01'`, sharedFixture: false },
     { questionId: c6(8), checkIndex: 0, sql: `UPDATE ${NET} SET name='C6-已改名-01' WHERE name='C6-同名设备'`, sharedFixture: false },
-    { questionId: c6(26), checkIndex: 1, sql: `UPDATE ${NET} SET unifiedStatus='0' WHERE unifiedStatus='2' AND tenantId IN (SELECT REL_TENANT_ID FROM V_TENANT WHERE TENANT_NAME='江州市澄川精密制造有限公司')`, sharedFixture: false },
+    // 改写共享公司租户全量告警态设备（unifiedStatus='2'），须标记为共享反例以免击穿引用同租户告警态的其他卷
+    { questionId: c6(26), checkIndex: 1, sql: `UPDATE ${NET} SET unifiedStatus='0' WHERE unifiedStatus='2' AND tenantId IN (SELECT REL_TENANT_ID FROM V_TENANT WHERE TENANT_NAME='江州市澄川精密制造有限公司')`, sharedFixture: true },
     { questionId: c6(16), checkIndex: 0, sql: "UPDATE V_SITE SET NAME='C6-改名站点' WHERE SITE_ID='V_SITE-C6-TWINA'", sharedFixture: false },
     { questionId: c6(5), checkIndex: 0, sql: `UPDATE ${FC} SET manufacturer='博科' WHERE manufacturer=''`, sharedFixture: false },
     { questionId: c6(37), checkIndex: 0, sql: "DELETE FROM V_TENANT WHERE TENANT_NAME!='江州市澄川精密制造有限公司'", sharedFixture: true },

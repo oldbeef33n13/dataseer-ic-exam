@@ -14,6 +14,7 @@ export function generateBackground(schemaCtx, { seed, resources, anchorMs, avail
   const rows = new Map();
   const rowsPerDevice = { EnterpriseNetworkLTP: 4, PhysicalServerDisk: 4, PhysicalServerMemory: 4, PhysicalServerPSU: 2 };
   for (const [table] of tables) {
+    if (table === FC) continue;
     const count = table === 'V_TENANT' ? tenants.count : resources * (rowsPerDevice[table] ?? 1);
     rows.set(table, Array.from({ length: count }, (_, index) => createDefaultRow(table, index, {}, random)));
   }
@@ -128,31 +129,72 @@ export function generateBackground(schemaCtx, { seed, resources, anchorMs, avail
     for (const column of ['tenantId', 'projectId', 'refParentSubnet']) pon[i][column] = pon[parent][column];
   }
 
-  for (const table of [STO, FC]) {
-    rows.get(table).forEach((row, index) => {
-      const draw = categoryRandom(seed, table, index, 'storage-family');
-      const classification = table === FC ? 'FcSwitch'
-        : ['HuaweiStorage', 'ThirdPartyStorage', 'FcSwitch'][index]
-          ?? (draw < 0.7 ? 'HuaweiStorage' : draw < 0.95 ? 'ThirdPartyStorage' : 'FcSwitch');
-      const fc = classification === 'FcSwitch';
-      row.unifiedStatus = index % 9 === 0 ? '1' : '0';
-      row.deviceType = fc ? 'fcswitch' : 'storage';
-      row.subClassName = fc ? 'FCSwitchDevice' : classification === 'HuaweiStorage'
-        ? ['EnterpriseStorage', 'FusionStorageDevice', 'HuaweiSmisStorageDevice'][index % 3]
-        : ['SmisStorageDevice', 'HPEStorageDevice', 'VSPStorageDevice'][index % 3];
-      row.manufacturer = fc ? (index % 3 ? '博科' : '思科') : classification === 'HuaweiStorage'
-        ? '华为' : { SmisStorageDevice: '联想', HPEStorageDevice: 'HPE', VSPStorageDevice: '日立' }[row.subClassName];
-      row.name = `${fc ? '存储交换机' : '存储阵列'}-${String(index + 1).padStart(2, '0')}`;
-      row.productmodel = `${row.manufacturer}-${fc ? 'FC' : '存储'}-系列${['A', 'B', 'C'][index % 3]}`;
-      const total = Math.round((2 + categoryRandom(seed, table, index, 'capacity-total') * 62) * 1000000);
-      const ratio = 0.1 + categoryRandom(seed, table, index, 'capacity-used') * 0.8;
-      row.totalCapacity = total;
-      row.totalStoragePoolCapacity = total;
-      row.usedCapacity = Math.round(total * ratio);
-      row.unUsedCapacity = total - row.usedCapacity;
-      row.usedCapacityRate = row.usedCapacity / total;
-    });
+  const fcCount = Math.min(Math.max(3, Math.round(resources * 0.15)), resources - 3);
+  const fcIndices = new Set([3]);
+  if (fcCount > 1) {
+    const span = resources - 4;
+    for (let k = 1; k < fcCount; k++) {
+      fcIndices.add(4 + Math.floor((k - 1) * span / (fcCount - 1)));
+    }
+    for (let idx = 4; fcIndices.size < fcCount && idx < resources; idx++) {
+      fcIndices.add(idx);
+    }
   }
+
+  let storageIndex = 0;
+  let huaweiIndex = 0;
+  let thirdPartyIndex = 0;
+  let fcIndex = 0;
+  const fcRows = [];
+  for (const [index, row] of rows.get(STO).entries()) {
+    row.unifiedStatus = index % 9 === 0 ? '1' : '0';
+    row.parentResId = row.projectId;
+    if (fcIndices.has(index)) {
+      const seq = fcIndex++;
+      row.deviceType = 'fcswitch';
+      row.subClassName = FC;
+      row.manufacturer = seq % 3 ? '博科' : '思科';
+      row.name = `存储交换机-${String(seq + 1).padStart(2, '0')}`;
+      row.productmodel = `${row.manufacturer}-FC-系列${['A', 'B', 'C'][seq % 3]}`;
+      row.totalCapacity = null;
+      row.totalStoragePoolCapacity = null;
+      row.usedCapacity = null;
+      row.unUsedCapacity = null;
+      row.usedCapacityRate = null;
+      const commonOverrides = {};
+      for (const column of schemaCtx.storageFcCommonColumns) {
+        commonOverrides[column] = row[column];
+      }
+      fcRows.push(createDefaultRow(FC, seq, commonOverrides, random));
+      continue;
+    }
+
+    const stoSeq = storageIndex++;
+    const draw = categoryRandom(seed, STO, index, 'storage-family');
+    const classification = stoSeq === 0 ? 'HuaweiStorage'
+      : stoSeq === 1 ? 'ThirdPartyStorage'
+      : (draw < 0.7 ? 'HuaweiStorage' : 'ThirdPartyStorage');
+    row.deviceType = 'storage';
+    if (classification === 'HuaweiStorage') {
+      const hSeq = huaweiIndex++;
+      row.subClassName = ['EnterpriseStorage', 'FusionStorageDevice', 'HuaweiSmisStorageDevice'][hSeq % 3];
+      row.manufacturer = '华为';
+    } else {
+      const tSeq = thirdPartyIndex++;
+      row.subClassName = ['SmisStorageDevice', 'HPEStorageDevice', 'VSPStorageDevice'][tSeq % 3];
+      row.manufacturer = { SmisStorageDevice: '联想', HPEStorageDevice: 'HPE', VSPStorageDevice: '日立' }[row.subClassName];
+    }
+    row.name = `存储阵列-${String(stoSeq + 1).padStart(2, '0')}`;
+    row.productmodel = `${row.manufacturer}-存储-系列${['A', 'B', 'C'][stoSeq % 3]}`;
+    const total = Math.round((2 + categoryRandom(seed, STO, index, 'capacity-total') * 62) * 1000000);
+    const ratio = 0.1 + categoryRandom(seed, STO, index, 'capacity-used') * 0.8;
+    row.totalCapacity = total;
+    row.totalStoragePoolCapacity = total;
+    row.usedCapacity = Math.round(total * ratio);
+    row.unUsedCapacity = total - row.usedCapacity;
+    row.usedCapacityRate = row.usedCapacity / total;
+  }
+  rows.set(FC, fcRows);
 
   // 背景站点按租户共享：非具名网络设备每 6 台归入该租户的一个非具名站点，具名场景保持原 placement。
   const namedSiteIds = new Set(selectedSites.map(site => site.SITE_ID));

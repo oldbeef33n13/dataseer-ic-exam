@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { checkExamCoverage, ExamCoverageError } from '../data/ic/coverage.mjs';
-import { alarmMednColumns, COL, NET, PON, six } from '../data/ic/engine/device-domains.mjs';
+import { alarmMednColumns, COL, FC, NET, PON, STO, primaryDomains } from '../data/ic/engine/device-domains.mjs';
 import { OwnershipConflictError, OwnershipLedger, ScenarioBuilder } from '../data/ic/engine/scenario-builder.mjs';
 import { keyedRandom } from '../data/ic/engine/schema.mjs';
 import { createSqlHelpers } from '../data/ic/engine/sql-helpers.mjs';
@@ -314,7 +314,7 @@ test('cross-domain exam witnesses resolve IDs and serials and rank the correct d
   db.exec('CREATE TABLE T_CURRENT_ALARM (CSN INTEGER PRIMARY KEY, MEDN TEXT, MECATEGORY TEXT, TENANTID TEXT, SEVERITY INTEGER, OCCURUTC INTEGER)');
   const insert = db.prepare("INSERT INTO T_CURRENT_ALARM (MEDN, MECATEGORY, TENANTID, SEVERITY, OCCURUTC) VALUES (?,?,'tenant',?,?)");
   const withinYesterday = sql.end - sql.day;
-  for (const domain of six) {
+  for (const domain of primaryDomains) {
     db.exec(`CREATE TABLE ${domain} (id TEXT PRIMARY KEY, projectId TEXT, sn TEXT UNIQUE, tenantId TEXT)`);
     db.prepare(`INSERT INTO ${domain} VALUES (?,?,?,?)`).run(domain, `${domain}-site`, `${domain}-sn`, 'tenant');
     insert.run(domain, alarmFamilies[domain], 1, withinYesterday);
@@ -335,8 +335,79 @@ test('cross-domain exam witnesses resolve IDs and serials and rank the correct d
     volume.registerWitnesses({ add: (id, query) => checks.set(id, query), extra() {}, boundary() {} }, sql);
   }
   assert.deepEqual(db.prepare(checks.get('D3-015')).all().map(row => row.id), [COL]);
-  assert.deepEqual(db.prepare(checks.get('D2-018')).all().map(row => row.projectId).sort(), six.map(domain => `${domain}-site`).sort());
-  assert.deepEqual(db.prepare(checks.get('D4-001')).all().map(row => row.id).sort(), [...six].sort());
+  assert.deepEqual(db.prepare(checks.get('D2-018')).all().map(row => row.projectId).sort(), primaryDomains.map(domain => `${domain}-site`).sort());
+  assert.deepEqual(db.prepare(checks.get('D4-001')).all().map(row => row.id).sort(), [...primaryDomains].sort());
+});
+
+test('ScenarioBuilder synchronizes Storage/FC pairs on addDevice, claim and syncStorageFcPairs', () => {
+  const ledger = new OwnershipLedger();
+  const hooks = makeMockHooks();
+  const commonCols = ['id', 'sn', 'name', 'ipAddress', 'tenantId', 'projectId', 'parentResId', 'totalCapacity'];
+  const schemaCtx = {
+    anchorMs: 1700000000000,
+    storageFcCommonColumns: commonCols,
+    tables: new Map([
+      [STO, { fields: [...commonCols, 'deviceType', 'subClassName'].map(column => ({ column, is_key: column === 'id' })) }],
+      [FC, { fields: [...commonCols, 'wwn'].map(column => ({ column, is_key: column === 'id' })) }],
+    ]),
+    primaryKey: () => 'id',
+    createDefaultRow(table, index, overrides) {
+      const base = {
+        id: `${table}-${index + 1}`,
+        sn: `${table}-SN-${index + 1}`,
+        name: `${table}-name-${index + 1}`,
+        ipAddress: `198.18.0.${index + 1}`,
+        tenantId: 'T-0',
+        projectId: 'S-0',
+        parentResId: 'S-0',
+        totalCapacity: 100,
+      };
+      if (table === FC) base.wwn = `wwn-${index + 1}`;
+      return { ...base, ...overrides };
+    },
+    validateRow: (_t, r) => r,
+  };
+  const tier0Sto = {
+    id: 'STO-T0-FC', sn: 'STO-SN-T0-FC', name: '存储交换机-01', ipAddress: '198.18.0.10',
+    tenantId: 'T-0', projectId: 'S-0', parentResId: 'S-0', totalCapacity: null,
+    deviceType: 'fcswitch', subClassName: FC,
+  };
+  const tier0Fc = {
+    id: 'STO-T0-FC', sn: 'STO-SN-T0-FC', name: '存储交换机-01', ipAddress: '198.18.0.10',
+    tenantId: 'T-0', projectId: 'S-0', parentResId: 'S-0', totalCapacity: null,
+    wwn: 'wwn-t0',
+  };
+  const rows = new Map([[STO, [tier0Sto]], [FC, [tier0Fc]]]);
+
+  const sharedBuilder = new ScenarioBuilder({ owner: 'shared-baseline', schemaCtx, rows, ledger, hooks });
+  const beforeShared = ledger.snapshotNonOwned(rows, 'shared-baseline', schemaCtx.primaryKey);
+  const claimedFc = sharedBuilder.claim(FC, tier0Fc, 'shared fc');
+  claimedFc.ipAddress = '';
+  sharedBuilder.syncStorageFcPairs();
+  ledger.assertNoUnauthorizedMutations(rows, 'shared-baseline', beforeShared, schemaCtx.primaryKey);
+  assert.equal(tier0Sto.ipAddress, '');
+  assert.equal(ledger.getEntry(STO, 'STO-T0-FC')?.owner, 'shared-baseline');
+  ledger.freezeOwner('shared-baseline');
+
+  const c6Builder = new ScenarioBuilder({ owner: 'C6', schemaCtx, rows, ledger, hooks });
+  assert.throws(() => c6Builder.claim(STO, r => r.id === 'STO-T0-FC', 'steal'), OwnershipConflictError);
+  const beforeC6 = ledger.snapshotNonOwned(rows, 'C6', schemaCtx.primaryKey);
+  const addedFc = c6Builder.addDevice(FC, 'new-fc', { tenantId: 'T-1', projectId: 'S-1', manufacturer: '' });
+  assert.equal(addedFc.totalCapacity, null);
+  assert.equal('deviceType' in addedFc, false);
+  const pairedSto = rows.get(STO).find(r => r.id === addedFc.id);
+  assert.equal(pairedSto.deviceType, 'fcswitch');
+  assert.equal(pairedSto.subClassName, FC);
+  assert.equal(pairedSto.sn, addedFc.sn);
+  assert.equal(pairedSto.parentResId, 'S-1');
+  addedFc.name = 'C6-改名FC';
+  c6Builder.syncStorageFcPairs();
+  ledger.assertNoUnauthorizedMutations(rows, 'C6', beforeC6, schemaCtx.primaryKey);
+  assert.equal(pairedSto.name, 'C6-改名FC');
+
+  addedFc.name = 'FC侧冲突';
+  pairedSto.name = 'STO侧冲突';
+  assert.throws(() => c6Builder.syncStorageFcPairs(), /Conflicting mutations/);
 });
 
 test('coverage.mjs enforces three-way inventory guard, prefix isolation and structured errors', () => {

@@ -224,6 +224,14 @@ export default {
 
     const fc0 = builder.claim(FC, rows.get(FC)[0], 'shared FC switch without IP');
     fc0.ipAddress = '';
+    for (let i = 0; i < 2; i++) {
+      const hqFc = builder.claim(
+        FC,
+        r => r !== fc0 && r.unifiedStatus === '0',
+        `shared headquarters FC switch #${i + 1}`,
+      );
+      placeInHq(hqFc);
+    }
 
     // 6. 认领并配置 PON 见证（保留前 12 台 OLT 与前 24 台 ONU 的共享语义，避免后续卷修改）
     const pon = rows.get(PON);
@@ -434,10 +442,11 @@ export default {
     }
 
     // 8. 声明 4 条共享基座链路（阶段 5 在端口生成后统一补全冗余与端口字段）
-    builder.addLink(core, access, 'core-access', { linkStatus: 2 });
-    builder.addLink(core, ipSwitch, 'core-ipswitch', { linkStatus: 0 });
-    builder.addLink(controller, core, 'controller-core', { linkStatus: 2 });
-    builder.addLink(core, servers[0], 'core-server0', { linkStatus: 0 });
+    // linkType 显式钉死，避免默认枚举抽到 1（LLDP）后与 D1-045 计数叠车
+    builder.addLink(core, access, 'core-access', { linkStatus: 2, linkType: 2 });
+    builder.addLink(core, ipSwitch, 'core-ipswitch', { linkStatus: 0, linkType: 2 });
+    builder.addLink(controller, core, 'controller-core', { linkStatus: 2, linkType: 2 });
+    builder.addLink(core, servers[0], 'core-server0', { linkStatus: 0, linkType: 2 });
 
     // 9. 声明共享基座告警（全部相对 anchorMs）
     for (let i = 0; i < 25; i++) {

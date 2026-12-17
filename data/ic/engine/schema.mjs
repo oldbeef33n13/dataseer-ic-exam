@@ -132,6 +132,18 @@ function isValidTimeValue(encoding, val) {
   return false;
 }
 
+export function storageFcCommonColumns(tablesOrModel) {
+  const stoFields = tablesOrModel instanceof Map
+    ? tablesOrModel.get(STO)?.fields
+    : tablesOrModel?.datasets?.find(dataset => dataset.table === STO)?.fields;
+  const fcFields = tablesOrModel instanceof Map
+    ? tablesOrModel.get(FC)?.fields
+    : tablesOrModel?.datasets?.find(dataset => dataset.table === FC)?.fields;
+  if (!stoFields || !fcFields) return Object.freeze([]);
+  const stoSet = new Set(stoFields.map(field => field.column));
+  return Object.freeze(fcFields.map(field => field.column).filter(column => stoSet.has(column)));
+}
+
 export function createSchemaContext(model, catalog, { seed, resources, tenants: requestedTenants, anchorMs }) {
   const tables = new Map();
   for (const dataset of model.datasets) {
@@ -194,8 +206,8 @@ export function createSchemaContext(model, catalog, { seed, resources, tenants: 
     if (field.scalar === 'Float') {
       const draw = rng ? rng() : keyedRandom(seed, dataset.table, index, column);
       const number = 10 + draw * 80;
-      // Both source catalogs declare capacity utilization as a 0..1 ratio.
-      if (column === 'usedCapacityRate' && [STO, FC].includes(dataset.table)) {
+      // Source catalog declares capacity utilization as a 0..1 ratio.
+      if (column === 'usedCapacityRate' && dataset.table === STO) {
         return Number((number / 100).toFixed(5));
       }
       return Number(number.toFixed(3));
@@ -257,6 +269,8 @@ export function createSchemaContext(model, catalog, { seed, resources, tenants: 
     return validateRow(table, row);
   }
 
+  const storageFcColumns = storageFcCommonColumns(tables);
+
   return {
     model,
     catalog,
@@ -268,6 +282,7 @@ export function createSchemaContext(model, catalog, { seed, resources, tenants: 
     enums,
     enumDefinitions,
     tenants,
+    storageFcCommonColumns: storageFcColumns,
     id,
     primaryKey,
     defaultValue,

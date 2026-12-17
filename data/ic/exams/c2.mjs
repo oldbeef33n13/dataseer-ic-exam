@@ -1,5 +1,5 @@
 import { routingChangeEventType } from '../icloud-alarm-profiles.mjs';
-import { NET, SRV, six } from '../engine/device-domains.mjs';
+import { NET, SRV, primaryDomains } from '../engine/device-domains.mjs';
 
 const c2 = n => `C2-${String(n).padStart(3, '0')}`;
 
@@ -16,7 +16,7 @@ export default {
     const todayStart = Date.UTC(new Date(end).getUTCFullYear(), new Date(end).getUTCMonth(), new Date(end).getUTCDate());
     const siteOfDevice = 'JOIN V_SITE s ON d.projectId=s.SITE_ID';
     const siteOfAlarm = 'JOIN V_SITE s ON a.STREXT13=s.SITE_ID';
-    const alarmDevices = where => six
+    const alarmDevices = where => primaryDomains
       .map(owner => `SELECT d.id ${alarmFrom(owner)} WHERE ${where}`)
       .join(' UNION ALL ');
 

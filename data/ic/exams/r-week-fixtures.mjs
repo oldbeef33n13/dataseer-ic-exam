@@ -1,4 +1,4 @@
-import { NET, SRV, STO, PON, FC, COL, six } from '../engine/device-domains.mjs';
+import { NET, SRV, STO, PON, COL, primaryDomains, siteDomains, vendorDomains } from '../engine/device-domains.mjs';
 
 /** R 周回归收口后的场景钉与升格题见证（原 r20261207）。 */
 const hour = 3600000;
@@ -168,9 +168,11 @@ export function buildRWeekFixtures(ctx) {
       ports: 2,
     });
 
-    // 030：状态异常交换机 + 服务器及其告警
+    // 030：状态异常交换机 + 服务器及其告警（交换机放非公司租户，避免与 C6-026 公司状态反例跨卷碰撞）
+    const otherSite = ctx.rows.get('V_SITE').find(s => s.TENANT_ID === shared.otherTenant.REL_TENANT_ID);
     const abnSw = builder.addDevice(NET, 'abn-sw', {
-      ...place,
+      tenantId: shared.otherTenant.REL_TENANT_ID,
+      projectId: otherSite.SITE_ID,
       name: 'R-状态异常交换机-01',
       classification: 'LSW',
       typeId: 'Lsw',
@@ -351,13 +353,13 @@ export function registerPromotedRWitnesses(w, sql, volId) {
     extra(4, `SELECT resId FROM (${rxSamples}) GROUP BY resId`, 5);
 
     // ref: D2-018 — 昨天紧急告警 → 站点
-    const alarmDevUnion = where => six.map(t =>
+    const alarmDevUnion = where => primaryDomains.map(t =>
       `SELECT d.projectId ${alarmFrom(t)} WHERE ${where}`
     ).join(' UNION ALL ');
     add(5, `SELECT DISTINCT u.projectId FROM (${alarmDevUnion(`a.SEVERITY=1 AND a.OCCURUTC >= ${yesterdayStart} AND a.OCCURUTC < ${todayStart}`)}) u`, 3, 'ref: D2-018');
 
     const typeUnion = [
-      [NET, '网络'], [SRV, '服务器'], [STO, '存储'], [FC, '存储'], [PON, 'PON'], [COL, '协作'],
+      [NET, '网络'], [SRV, '服务器'], [STO, '存储'], [PON, 'PON'], [COL, '协作'],
     ].map(([table, type]) => `SELECT id, '${type}' AS type FROM ${table}
       ${table === PON ? "WHERE classification IN ('ne.category.olt','ne.category.onu')" : ''}`).join(' UNION ALL ');
     add(6, `SELECT type, COUNT(DISTINCT id) FROM (${typeUnion}) GROUP BY type`, 5);
@@ -446,7 +448,6 @@ export function registerPromotedRWitnesses(w, sql, volId) {
       `SELECT d.classification AS type FROM ${SRV} d WHERE ${company} AND d.classification IS NOT NULL`,
       `SELECT d.subClassName AS type FROM ${STO} d WHERE ${company} AND d.subClassName IS NOT NULL`,
       `SELECT d.classification AS type FROM ${PON} d WHERE ${company} AND d.classification IS NOT NULL`,
-      `SELECT 'FcSwitch' AS type FROM ${FC} d WHERE ${company}`,
       `SELECT d.classification AS type FROM ${COL} d WHERE ${company} AND d.classification IS NOT NULL`,
     ].join(' UNION ALL ');
     add(23, `SELECT u.type FROM (${companyTypes}) u GROUP BY u.type`, 4, '#14 分类统计，是否仅在线须声明');
@@ -471,7 +472,6 @@ export function registerPromotedRWitnesses(w, sql, volId) {
       `SELECT d.name, d.ipAddress, d.classification FROM ${SRV} d WHERE ${hq}`,
       `SELECT d.name, d.ipAddress, d.subClassName FROM ${STO} d WHERE ${hq}`,
       `SELECT d.name, d.ipAddress, d.classification FROM ${PON} d WHERE ${hq}`,
-      `SELECT d.name, d.ipAddress, 'FcSwitch' FROM ${FC} d WHERE ${hq}`,
       `SELECT d.name, d.ipAddress, d.classification FROM ${COL} d WHERE ${hq}`,
     ].join(' UNION ALL ');
     add(28, `SELECT 1 FROM (SELECT COUNT(*) AS n FROM (${hqInventory})) WHERE n BETWEEN 10 AND 500`);
@@ -496,7 +496,7 @@ export function registerPromotedRWitnesses(w, sql, volId) {
     add(31, `SELECT c.id FROM EnterpriseSlot c WHERE c.functionType='PWR' AND c.unifiedHealthStatus=1`, 1, '#21-3');
 
     // 032 — 最近 30 天紧急告警 Top5（#21-6）
-    const crit30 = six.map(t =>
+    const crit30 = primaryDomains.map(t =>
       `SELECT d.id AS id, COUNT(DISTINCT a.CSN) AS cnt ${alarmFrom(t)}
         WHERE a.SEVERITY=1 AND a.OCCURUTC >= ${end - 30 * day} AND a.OCCURUTC < ${end}
         GROUP BY d.id`
@@ -545,18 +545,18 @@ export function registerPromotedRWitnesses(w, sql, volId) {
       WHERE ${olt} AND k.neContrlableRate IS NOT NULL AND ${window(end - 30 * day, end)}
       ORDER BY k.neContrlableRate DESC, d.id ASC LIMIT 1`, 1, '#24-13');
 
-    // 043 — 当前离线设备台数（本卷声明六域；离线档 1/3）
-    const offlineUnion = six.map(t =>
+    // 043 — 当前离线设备台数（本卷声明主设备域去重；离线档 1/3）
+    const offlineUnion = primaryDomains.map(t =>
       `SELECT d.id FROM ${t} d WHERE d.unifiedStatus IN ('1','3')`
     ).join(' UNION ALL ');
-    add(43, `SELECT id FROM (${offlineUnion})`, 1, '#24-21 声明六域');
+    add(43, `SELECT id FROM (${offlineUnion})`, 1, '#24-21 声明主设备域去重');
     extra(43, `SELECT d.id FROM ${NET} d WHERE d.name='R-离线交换机-01' AND d.unifiedStatus='1'`);
 
-    // 044 — 厂商华为 × 当前未清除告警条数（协作域无 manufacturer，声明 NET/SRV/STO/PON/FC）
-    const huaweiAlarms = [NET, SRV, STO, PON, FC].map(t =>
+    // 044 — 厂商华为 × 当前未清除告警条数（协作域无 manufacturer，声明 NET/SRV/STO/PON，含 FC 子集）
+    const huaweiAlarms = vendorDomains.map(t =>
       `SELECT a.CSN ${alarmFrom(t)} WHERE d.manufacturer='华为' AND a.CLEARED=0`
     ).join(' UNION ALL ');
-    add(44, `SELECT CSN FROM (${huaweiAlarms})`, 1, '#24-22 五域；协作无 manufacturer');
+    add(44, `SELECT CSN FROM (${huaweiAlarms})`, 1, '#24-22 四表；协作无 manufacturer');
 
     // 045 — 与 Core-SW-01 相连的交换机上的告警
     const corePeers = `SELECT CASE WHEN l.aNeResId=c.id THEN l.zNeResId ELSE l.aNeResId END AS peer
@@ -575,7 +575,7 @@ export function registerPromotedRWitnesses(w, sql, volId) {
       GROUP BY d.id ORDER BY avgcpu DESC, d.id ASC LIMIT 1`, 1, '#24-26');
 
     // 048 — 服务器数量 + 存储数量
-    add(48, `SELECT (SELECT COUNT(*) FROM ${SRV}) + (SELECT COUNT(*) FROM ${STO}) AS n`, 1, '#24-27 存储不含 FC');
+    add(48, `SELECT (SELECT COUNT(*) FROM ${SRV}) + (SELECT COUNT(*) FROM ${STO} WHERE deviceType='storage') AS n`, 1, '#24-27 存储不含 FC');
 
     // 049 — 最近 30 天 Core-SW-01 CPU 利用率趋势
     add(49, `SELECT k.ts, k.cpuUsage FROM NetworkDeviceKPI k JOIN ${NET} d ON k.resId=d.id
@@ -587,7 +587,7 @@ export function registerPromotedRWitnesses(w, sql, volId) {
     extra(50, `SELECT d.id FROM ${NET} d JOIN T_CURRENT_ALARM a ON (a.MEDN=d.id OR a.MEDN=d.sn) WHERE ${sw} AND a.CLEARED=0 GROUP BY d.id`);
 
     // 051 — ref: D5-032 异常物理链路按站点计数
-    const linkEnds = `(SELECT id, projectId FROM ${NET} UNION ALL SELECT id, projectId FROM ${SRV} UNION ALL SELECT id, projectId FROM ${STO} UNION ALL SELECT id, projectId FROM ${PON} UNION ALL SELECT id, projectId FROM ${FC})`;
+    const linkEnds = `(${siteDomains.map(t => `SELECT id, projectId FROM ${t}`).join(' UNION ALL ')})`;
     add(51, `SELECT s.NAME, COUNT(DISTINCT l.id) AS n FROM EnterprisePhysicalLink l JOIN ${linkEnds} d ON (l.aNeResId=d.id OR l.zNeResId=d.id) JOIN V_SITE s ON d.projectId=s.SITE_ID WHERE l.linkStatus IN (2,3,4) GROUP BY s.SITE_ID, s.NAME`, 1, 'ref: D5-032');
 
     // 052 — ref: D4-033 Core-SW-01 GigabitEthernet0/0/1 近 7 天 ifOutBandRate
@@ -610,13 +610,7 @@ export function registerPromotedRWitnesses(w, sql, volId) {
       AND EXISTS (SELECT 1 FROM T_CURRENT_ALARM a WHERE (a.MEDN=d.id OR a.MEDN=d.sn) AND a.CLEARED=0)`, 1);
 
     // 056 — ref: D5-034 江州总部跨域设备台数
-    const hqDeviceUnion = [
-      `SELECT d.id FROM ${NET} d WHERE ${hq}`,
-      `SELECT d.id FROM ${SRV} d WHERE ${hq}`,
-      `SELECT d.id FROM ${STO} d WHERE ${hq}`,
-      `SELECT d.id FROM ${FC} d WHERE ${hq}`,
-      `SELECT d.id FROM ${PON} d WHERE ${hq}`,
-    ].join(' UNION ALL ');
+    const hqDeviceUnion = siteDomains.map(t => `SELECT d.id FROM ${t} d WHERE ${hq}`).join(' UNION ALL ');
     add(56, `SELECT u.id FROM (${hqDeviceUnion}) u`, 5, 'ref: D5-034');
 }
 

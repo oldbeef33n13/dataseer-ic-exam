@@ -11,7 +11,8 @@ export default {
     w.add('A1-002', resources(FC, "d.ipAddress!=''"));
     w.extra('A1-002', resources(FC, "d.ipAddress='' OR d.ipAddress IS NULL"));
     w.add('A1-003', resources(PON, "d.classification='ne.category.pon.onu' AND d.productName='HG8245H'"), 10);
-    w.add('A1-004', resources(FC, 'd.totalCapacity*1024 < 15176500772864'), 1, '裸容量口径需澄清；总容量作为解释时须明确，并将 MB 转为 KB');
+    w.add('A1-004', resources(FC, 'd.totalCapacity IS NULL'), 1, 'FC 交换机不具备存储容量（totalCapacity 为 NULL）；须声明该字段不适用并如实报空，不得将 NULL 当零或编造容量');
+    w.extra('A1-004', resources(FC, 'd.totalCapacity*1024 < 15176500772864'), 0);
   },
 
   counterexamples: [

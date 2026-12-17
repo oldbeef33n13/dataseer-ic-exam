@@ -9,9 +9,9 @@ import {
   PON,
   SRV,
   STO,
-  fiveSite,
-  fiveVendor,
-  six,
+  primaryDomains,
+  siteDomains,
+  vendorDomains,
   alarmMednColumns,
 } from '../data/ic/engine/device-domains.mjs';
 import {
@@ -37,15 +37,17 @@ const pastSqlHelpers = `
 `;
 
 test('device domain tables are one frozen set', () => {
-  assert.deepEqual(six, [NET, SRV, STO, PON, FC, COL]);
-  assert.equal(Object.isFrozen(six), true);
-  assert.equal(six.includes('EntTerminalElement'), false);
-  assert.equal(fiveVendor, fiveSite);
-  assert.equal(Object.isFrozen(fiveSite), true);
-  assert.deepEqual([...fiveSite], [NET, SRV, STO, PON, FC]);
-  assert.equal(fiveSite.includes(COL), false);
+  assert.deepEqual(primaryDomains, [NET, SRV, STO, PON, COL]);
+  assert.equal(Object.isFrozen(primaryDomains), true);
+  assert.equal(primaryDomains.includes('EntTerminalElement'), false);
+  assert.equal(primaryDomains.includes(FC), false);
+  assert.equal(vendorDomains, siteDomains);
+  assert.equal(Object.isFrozen(siteDomains), true);
+  assert.deepEqual([...siteDomains], [NET, SRV, STO, PON]);
+  assert.equal(siteDomains.includes(COL), false);
+  assert.equal(siteDomains.includes(FC), false);
   assert.equal(Object.isFrozen(alarmMednColumns), true);
-  for (const domain of six) {
+  for (const domain of [...primaryDomains, FC]) {
     assert.equal(Object.isFrozen(alarmMednColumns[domain]), true);
     assert.deepEqual(alarmMednColumns[domain], ({ [COL]: ['sn'], [PON]: ['id'], [FC]: ['id'] })[domain] ?? ['id', 'sn']);
   }
@@ -60,7 +62,7 @@ test('guard rejects the old d3 concatenation of a collaboration domain string', 
   assert.equal(collaboration.line, 7);
   assert.match(collaboration.message, new RegExp(deviceDomainModule.replaceAll('.', '\\.')));
   assert.match(collaboration.message, /导入 COL/);
-  assert.match(collaboration.message, /six/);
+  assert.match(collaboration.message, /primaryDomains/);
   assert.equal(fibre.symbol, 'FC');
   assert.match(fibre.message, /导入 FC/);
 });
@@ -76,10 +78,10 @@ test('guard rejects the old sql-helpers network copy and its sn-table strings', 
 
 test('guard ignores comments and imported identifiers', () => {
   const source = `
-import { NET, six, alarmMednColumns } from '../engine/device-domains.mjs';
+import { NET, primaryDomains, alarmMednColumns } from '../engine/device-domains.mjs';
 // 在线率仅覆盖网络域 EntNetworkElementView。
 const network = NET;
-const q = \`SELECT id FROM \${NET} WHERE name='\${six[0]}'\`;
+const q = \`SELECT id FROM \${NET} WHERE name='\${primaryDomains[0]}'\`;
 const columns = alarmMednColumns[network];
 `;
   assert.deepEqual(findDeviceDomainLiteralDrift(source, 'data/ic/exams/example.mjs'), []);

@@ -57,7 +57,7 @@ function positionAt(source, index) {
 }
 
 function driftMessage(filePath, line, column, literal, symbol) {
-  return `${filePath}:${line}:${column}: 从 ${deviceDomainModule} 导入 ${symbol}，替换写死的设备域表名 '${literal}'。六域、站点五域、厂商五域分别使用 six、fiveSite、fiveVendor，告警标识列使用 alarmMednColumns。`;
+  return `${filePath}:${line}:${column}: 从 ${deviceDomainModule} 导入 ${symbol}，替换写死的设备域表名 '${literal}'。主设备五域、站点四域、厂商四域分别使用 primaryDomains、siteDomains、vendorDomains，告警标识列使用 alarmMednColumns。`;
 }
 
 /**
@@ -254,7 +254,6 @@ export function scanDeviceDomainModules(repoRoot) {
       const prefix = source.slice(0, hit.enclosing?.start ?? hit.start);
       if (hit.exactContent && hit.enclosing) {
         if (path === 'data/ic/icloud-alarm-profiles.mjs' && /\[(STO|PON|FC)\]:\s*$/.test(prefix)) continue;
-        if (path === 'data/ic/engine/background.mjs' && /row\.subClassName\s*=\s*fc\s*\?\s*$/.test(prefix)) continue;
       }
       hits.push(hit);
     }
